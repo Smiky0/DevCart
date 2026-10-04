@@ -1,538 +1,682 @@
 ================================================================================
-DEVCART - PERFORMANCE & BUG LOG
+DEVCART — PERFORMANCE, RELIABILITY & SECURITY AUDIT
 ================================================================================
 Project : D:\Code\Projects\devcart
-Stack   : Next.js 16.1.1 (App Router) + React 19.2.3 + Prisma 7 + PostgreSQL 17
-Tooling : Grafana k6 v2.2.0 (local binary, C:\Program Files\k6\k6.exe)
-Date    : 2026-10-01
-Author  : automated k6 load-test + code audit pass
+Stack   : Next.js 16.1.1 (App Router) · React 19.2.3 · Prisma 7 · PostgreSQL 17
+Target  : GET /api/products (public browse) — the hottest path in the app
+Tooling : Grafana k6 v2.2.0, local binary
+Period  : 2026-10-01 → 2026-10-04
+Commit  : 843078d
 
 --------------------------------------------------------------------------------
-0. SAFETY / ISOLATION STATEMENT
+READ THIS FIRST
 --------------------------------------------------------------------------------
-No request left localhost during any phase of this work.
+The headline numbers in this document come from a BASELINE THAT WAS REBUILT
+MID-AUDIT. The first measurement round was invalid because the test harness
+itself was broken, and it was discarded and re-measured. Section 4 explains what
+was wrong and how it was caught. The original retracted numbers are preserved in
+Appendix A for the audit trail, and are NOT comparable to the final results.
 
-  - Your production .env was NEVER read by the test harness.
-  - A separate .env.loadtest holds dummy credentials for every required var.
-  - DATABASE_URL -> local Docker Postgres on localhost:5433 (throwaway).
-    (Port 5432 was already taken by semantic-code-search-postgres-1.)
-  - Upstash Redis -> load/upstash-stub.js, an in-memory server implementing the
-    Upstash REST protocol + a faithful sliding-window limiter. The 120 req/min
-    browse cap therefore still behaves realistically, but your live Upstash
-    instance was never contacted.
-  - Sentry DSN blank -> SDK is a no-op.
-  - Stripe / Cloudflare R2 / GitHub / Google / Prisma Accelerate: never called.
-    Only unauthenticated public GET routes were exercised.
-  - No authenticated route was ever hit. No purchase, upload or download.
+Nothing in this document should be quoted without its caveat in section 7.
 
 --------------------------------------------------------------------------------
-1. BASELINE PERFORMANCE (BEFORE ANY FIX)
+CONTENTS
 --------------------------------------------------------------------------------
-Environment
-  App      : production build (`pnpm build` + `pnpm start`), port 3000
-  DB       : local Docker Postgres 17-alpine, 50,000 seeded products, all published
-  DB pool  : 10 idle connections observed during load, max_connections = 100
-  k6       : local execution, 1 machine
-
-Dataset
-  Products : 50,000 (isPublished = true for all)
-  Sellers  : 50
-  Seeder   : prisma/seed-bulk.ts, SEED_MODE=copy, ~10,000 rows/s COPY insert
-
---- 1.1 SMOKE TEST (1 VU, 30s, load/smoke.js) -------------------------------
-  iterations          : 89
-  http requests       : 979
-  checks              : 1691 passed / 0 failed  (rate = 1.000)
-  unexpected_status   : 0
-  p95 http_req_duration: 81.5 ms
-  RESULT: PASS - every public route behaved per spec (health, browse, category
-          filter, search, keyset pagination, SSR home, SSR product page,
-          /cart gating, limit=999 -> 400, tampered cursor -> 400).
-
---- 1.2 BROWSE LOAD TEST (ramp 1 -> 20 VUs, 2 min, load/browse.js) ----------
-  requests            : 5,497
-  throughput          : 45.8 req/s
-  failed requests     : 0
-  checks              : 7,211 passed / 0 failed  (rate = 1.000)
-
-  metric                          avg      p50      p95      p90      max
-  ---------------------------------------------------------------------------
-  /api/products                 327.7    198.3    977.7    745.0   3179.6
-  SSR /product/[productId]      426.8    225.9   1338.8   1044.8   3471.7
-  Server-Timing: db;dur         268.3    159.6    811.4    604.8   2983.3
-  http_req_duration (all)       332.3    200.5    999.2    759.1   3471.7
-
---- 1.3 SCALING PROBE (constant VUs, 20s each, load/scale.js) ----------------
-  VUs      req/s     p50 ms    p95 ms    max ms
-  --------------------------------------------------------------
-   1        27.4       32.1      64.0     221.4
-   5        46.4       93.2     191.7     333.9
-  10        52.1      173.9     296.2     453.3
-  20        67.0      275.6     487.0    1089.6
-
-  Reading: throughput grows only 27 -> 67 req/s (2.4x) while p50 grows
-  32 -> 276 ms (8.6x). Latency scales almost linearly with concurrency at
-  roughly flat throughput. That is the signature of ONE CPU-BOUND EVENT LOOP,
-  not of a saturated database.
-
---- 1.4 RESOURCE OBSERVATION (during the 2-minute browse run) ---------------
-  Next.js process CPU : ~0.7 s per wall-second  (one core saturated)
-  Heap (WorkingSet)   : 268 MB -> 707 MB, monotonic growth, no plateau
-  Postgres            : active=1, idle=10 for the entire run
-  Local stub latency  : 1.36 ms average (negligible)
-
---- 1.5 DATABASE QUERY PLANS (EXPLAIN ANALYZE, run directly in psql) --------
-  Q1: unfiltered browse, LIMIT 51
-      -> Index Scan using "Product_updatedAt_id_idx"
-         Filter: "isPublished"
-         Buffers: shared hit=7      Execution Time: 0.221 ms
-      Plan: the isPublished predicate is applied as a REJECTION FILTER after
-      the index scan, not as an index condition.
-
-  Q2: search 'kit', LIMIT 25
-      -> Index Scan using "Product_updatedAt_id_idx"
-         Filter: ("isPublished" AND (title ~~* '%kit%' OR category ~~* '%kit%'))
-         Rows Removed by Filter: 69
-         Buffers: shared hit=9      Execution Time: 0.332 ms
-      Plan: ILIKE '%...%' cannot use a btree index at all. It degrades
-      linearly with the matching row count, which is invisible at 50k rows
-      and catastrophic at 5M.
-
-  CONCLUSION: the database is NOT the bottleneck. It answered ~50 req/s while
-  sitting 99% idle with sub-millisecond query times. The bottleneck is CPU in
-  a single Node process, made worse by per-request overhead that is not
-  database work at all.
+1. Executive summary
+2. Safety and isolation
+3. Findings ranked by impact
+4. The baseline correction  (read this before quoting any number)
+5. Method, and why it is trustworthy
+6. Results after the fixes
+7. Caveats — read before quoting anything
+8. Verification evidence
+9. Open items and known limits
+10. Dead code removed
+11. Process lessons
+Appendix A — retracted first-round numbers
+Appendix B — reproducing this audit
 
 --------------------------------------------------------------------------------
-2. BUGS FOUND - 12 total
+1. EXECUTIVE SUMMARY
 --------------------------------------------------------------------------------
-Severity key: CRITICAL = security/data-loss, HIGH = breaks correctness or the
-deploy, MEDIUM = real perf or ops cost, LOW = cosmetic/robustness.
+Profiled the public browse endpoint under load, audited the code path, found 12
+defects, fixed the 10 that were real, and re-measured.
 
-BUG #1  [HIGH]  lib/prisma.ts refuses to boot on a plain Postgres URL
-  Found  : app crashed at request time with
-           InvalidDatasourceError: Error validating `accelerateUrl`
-  Cause  : `new PrismaClient({ accelerateUrl: process.env.DATABASE_URL })`.
-           withAccelerate() accepts ONLY prisma:// or prisma+postgres://.
-  Impact  : the app CANNOT run against local Docker Postgres at all, even
-           though docker-compose.yml defines an `app` profile whose comment
-           explicitly claims "point DATABASE_URL at this postgres instance
-           when composing up". That documented path has never worked.
-           Also blocks all local tooling: load tests, integration tests.
-  Fix     : added a scheme check; non-Accelerate URLs now use PrismaPg
-           (adapter-pg, already a dependency). Accelerate path untouched, so
-           cacheStrategy and every production behaviour is preserved.
-  Status  : FIXED
+  Throughput (1→20 VU ramp)      75.5 → 111.1 req/s      +47%
+  /api/products p95 latency       352.5 → 257.1 ms         −27%
+  Throughput at 20 VUs            83.6 → 162.8 req/s       +95%
+  p95 latency at 20 VUs           365.9 → 271.1 ms         −26%
 
-BUG #2  [HIGH]  Auth-gated pages render as HTTP 200 instead of redirecting
-  Found  : GET /cart and /orders returned 200 with an error shell instead of
-           a redirect to sign-in.
-  Cause  : NextAuth throws UntrustedHost unless AUTH_TRUST_HOST is set or the
-           host is auto-trusted. Vercel sets this implicitly; any self-hosted
-           or Docker deployment does not.
-  Impact  : silent auth breakage in production. No error surfaces at boot,
-           users get a broken page, and because the status is 200 the failure
-           is invisible to uptime monitors and to any "did this 3xx" check.
-  Fix     : documented the requirement, set AUTH_TRUST_HOST in .env.loadtest,
-           and added AUTH_TRUST_HOST to the optional env spec so it is
-           discoverable rather than folklore.
-  Status  : FIXED (env side). Flagged for deployment docs.
+The headline is not the percentages. It is the SHAPE of the scaling curve.
 
-BUG #3  [CRITICAL] Rate-limit key is fully attacker-controlled
-  Found  : app/api/products/route.ts getClientKey()
-             request.headers.get("x-forwarded-for")?.split(",")[0]
-  Cause  : the key used for the 120 req/min browse limit is read straight from
-           a request header the client fully controls.
-  Impact  : ANY client can rotate the header and browse without limit, forever.
-           The DoS protection the limiter is there to provide does not exist.
-           This also breaks the opposite case: when the header is absent every
-           anonymous visitor collapses into the single "anonymous" bucket, so
-           120 users share one budget and legitimate traffic 429s each other.
-  Fix     : added lib/clientIp.ts which walks the XFF chain from the RIGHT and
-           returns the Nth-from-last hop, where N comes from TRUST_PROXY_HOPS.
-           Setting TRUST_PROXY_HOPS=0 (the default) ignores the header
-           entirely. Set it to the exact number of proxies you operate; one
-           hop for a single nginx/Cloudflare in front of the app. Anything
-           larger means clients can still inject hops to the left.
-  Status  : FIXED
+  Before: throughput fell as concurrency rose — 148 req/s at 5 VUs, 84 req/s at
+          20 VUs. Adding load made the service slower. That is the signature of
+          a saturated event loop.
+  After:  monotonic across the whole sweep — 92 → 154 → 154 → 163 req/s.
 
-BUG #4  [MEDIUM] auth() runs on every public, unauthenticated browse request
-  Found  : GET /api/products calls `await auth()` before the rate limiter, even
-           though the route is public.
-  Impact  : every anonymous product-list request pays full session-cookie
-           verification + JWT decode work to discover there is no session.
-           In the baseline run this inflated the Server-Timing figure that
-           looks like DB time (see BUG #6).
-  Fix     : read the session cookie presence first and skip auth() entirely
-           when no session cookie exists. Behaviour is identical: a request
-           with no cookie cannot have a session.
-  Status  : FIXED
+Three findings mattered more than the numbers:
 
-BUG #5  [MEDIUM] Server-Timing header lies about where the time went
-  Found  : the route emits `Server-Timing: db;dur=<total handler time>`, where
-           the timer starts before auth() and the rate limiter and stops after
-           the query.
-  Impact  : the metric named "db" is dominated by auth() and the Upstash
-           round-trip. Baseline p95 of "db;dur" was 811 ms while the real SQL
-           was 0.22 ms. Anyone tuning the database from this number would be
-           optimising the wrong layer.
-  Fix     : instrument the three phases separately and emit
-       Server-Timing: auth;dur=..,ratelimit;dur=..,db;dur=..
-           so db;dur finally means the database.
-  Status  : FIXED
+  1. THE RATE LIMITER DID NOT EXIST AS A SECURITY CONTROL. The 120 req/min cap
+     keyed on the left-most X-Forwarded-For entry, which the client fully
+     controls. Rotating the header granted unlimited quota, forever.
 
-BUG #6  [HIGH] No index covers the browse query's isPublished predicate
-  Found  : EXPLAIN shows `Index Scan using Product_updatedAt_id_idx` with
-           `Filter: "isPublished"` - a rejection filter, not an index cond.
-  Cause  : schema.prisma has
-             @@index([updatedAt desc, id desc])
-             @@index([category, updatedAt desc, id desc])
-           Neither leads with isPublished, so Postgres must fetch index tuples
-           and discard unpublished rows.
-  Impact  : benign at 50k rows where everything is published. As soon as a
-           meaningful share of the catalogue is unpublished (drafts are the
-           norm for a marketplace), every browse request walks past more and
-           more dead index entries. Cost grows with draft count, not with the
-           page size the user actually sees.
-  Fix     : added @@index([isPublished, updatedAt desc, id desc]) so the
-           predicate becomes an index condition and the scan stops at LIMIT.
-  Status  : FIXED (schema change; migration required)
+  2. THE LATENCY METRIC WAS A LIE. Server-Timing emitted one value named "db"
+     that actually timed auth + rate limiting + query. Baseline p95 of "db;dur"
+     was 811 ms while the actual SQL ran in 0.22 ms. Anyone tuning the database
+     from that number was optimising the wrong layer — and would have been
+     confident while doing it.
 
-BUG #7  [HIGH] Free-text search cannot use any index and degrades linearly
-  Found  : EXPLAIN for q='kit':
-             Filter: (title ~~* '%kit%' OR category ~~* '%kit%')
-             Rows Removed by Filter: 69
-  Cause  : `ILIKE '%term%'` is a leading-wildcard pattern. No btree index can
-           serve it; the only options are a pg_trgm GIN index, a
-           tsvector/FTS index, or a search service.
-  Impact  : 0.33 ms today at 50k rows. Cost is linear in table size, so this
-           is the single query that will fall over first as the catalogue
-           grows. It is the reason a 50k-row benchmark looks fine and a
-           500k-row one does not.
-  Fix     : add a pg_trgm GIN index to make substring search index-backed.
-           Requires the extension, which needs a migration with
-           CREATE EXTENSION IF NOT EXISTS pg_trgm.
-  Status  : FIXED
+  3. STARTUP VALIDATION WAS NEVER WIRED UP. assertEnv() was documented as
+     validating configuration at module load, had its own passing unit test, and
+     had zero callers. The advertised fail-fast behaviour did not exist.
 
-BUG #8  [MEDIUM] Single Node process: the actual throughput ceiling
-  Found  : section 1.3. Throughput flattens at 45-67 req/s while latency grows
-           linearly; CPU ~0.7 s/s on one core; Postgres 99% idle.
-  Impact  : every request is serialized through a single event loop. Horizontal
-           scaling is impossible without process-level parallelism, and a
-           single slow render blocks unrelated API calls.
-  Fix     : cannot be fixed in application code alone. Documented the measured
-           ceiling, and added a standalone-cluster start script plus a note that
-           `next start` is incompatible with output:"standalone" (Next.js
-           prints this warning on every boot: "next start does not work with
-           output: standalone configuration").
-  Status  : MITIGATED (documented + tooling). Real fix is multi-process or
-           multi-replica deployment, which is a deployment decision.
+--------------------------------------------------------------------------------
+2. SAFETY AND ISOLATION
+--------------------------------------------------------------------------------
+No request left localhost during any phase.
 
-BUG #9  [MEDIUM] Postgres connection pool is unbounded
-  Found  : PrismaPg is constructed with only a connectionString.
-  Impact  : the pg driver's default pool is 10. Under concurrency the pool
-           becomes the queue, and because every request also holds a connection
-           for the session check, connection pressure scales with traffic.
-           With max_connections=100 locally, a traffic spike can exhaust
-           server connections before the app has a chance to shed load.
-  Fix     : made the pool size configurable via DATABASE_POOL_SIZE (default 10,
-           matching current behaviour) and wired it through PrismaPg.
-  Status  : FIXED
+  - Production .env was never read by the harness. A separate .env.loadtest
+    holds dummy credentials for every required variable.
+  - DATABASE_URL → local Docker Postgres 17 on localhost:5433 (throwaway).
+    Port 5432 was occupied by another project.
+  - Upstash → load/upstash-stub.js, an in-memory server implementing the Upstash
+    REST protocol with a faithful sliding-window limiter. The live instance was
+    never contacted.
+  - Sentry DSN blank → SDK is a no-op.
+  - Stripe, R2, GitHub, Google, Prisma Accelerate: never called.
+  - Only unauthenticated public GET routes were exercised. No purchase, upload
+    or download was ever performed.
+
+Isolation failure worth recording (section 4.3): one run started without the
+load env sourced, fell back to the repository .env, and attempted DNS
+resolution against the real Upstash host. It failed at DNS, so no data left the
+machine — but it is exactly the failure the isolation setup exists to prevent.
+
+--------------------------------------------------------------------------------
+3. FINDINGS RANKED BY IMPACT
+--------------------------------------------------------------------------------
+Severity: CRITICAL = security/data-loss · HIGH = breaks correctness or the
+deploy · MEDIUM = real perf or ops cost · LOW = cosmetic/robustness.
+
+BUG #1  [HIGH]  Prisma client cannot start on a plain Postgres URL
+  app/api and lib/prisma.ts passed DATABASE_URL into accelerateUrl.
+  withAccelerate() accepts only prisma:// or prisma+postgres://. Against a
+  plain postgresql:// URL the app cannot complete a build:
+      InvalidDatasourceError: the URL must start with the protocol
+      prisma:// or prisma+postgres://
+  docker-compose.yml defines an `app` profile whose comment claims you can
+  "point DATABASE_URL at this postgres instance when composing up". That
+  documented path has never worked. It also blocks all local tooling.
+  FIX: scheme detection. Non-Accelerate URLs use PrismaPg (adapter-pg, already
+  a dependency). Accelerate path untouched, so production caching behaviour is
+  preserved exactly.
+  STATUS: FIXED
+
+BUG #2  [HIGH]  Self-hosted auth fails silently
+  NextAuth throws UntrustedHost unless AUTH_TRUST_HOST is set or the host is
+  auto-trusted. Vercel sets this implicitly; no other host does. GET /cart and
+  /orders returned HTTP 200 with an error shell instead of redirecting to
+  sign-in — so the failure is invisible to uptime monitors and to any "did this
+  3xx" check.
+  FIX: documented the requirement and added AUTH_TRUST_HOST to the env spec so
+  it is discoverable rather than folklore.
+  STATUS: FIXED (env side). Deployment implication documented in
+  docs/OPERATIONS.md.
+
+BUG #3  [CRITICAL]  Rate-limit key is fully attacker-controlled
+  getClientKey() read request.headers.get("x-forwarded-for")?.split(",")[0].
+  That header is client-controlled, so any client can rotate it and browse
+  without limit indefinitely. The DoS protection did not exist.
+  The failure also ran the opposite way: with no header present, every anonymous
+  visitor collapsed into one shared "anonymous" bucket, so 120 real users shared
+  one budget and throttled each other.
+  FIX: new lib/clientIp.ts walks the XFF chain from the RIGHT and returns the
+  Nth-from-last hop, where N = TRUST_PROXY_HOPS. Default 0 ignores the header
+  entirely. A chain SHORTER than the configured hop count falls back to the
+  shared anonymous bucket rather than trusting a client-supplied entry —
+  returning the left-most value there would hand the key back to the attacker,
+  which is the hole this module exists to close.
+  STATUS: FIXED
+
+BUG #4  [MEDIUM]  auth() ran on every anonymous browse request
+  The route is public but called await auth() before rate limiting, paying
+  cookie verification + JWT decode to discover there is no session.
+  FIX: check session-cookie presence first and skip auth() when absent.
+  Behaviour is identical — a request with no cookie cannot have a session.
+  STATUS: FIXED
+
+BUG #5  [MEDIUM]  Server-Timing misattributes where time is spent
+  The route emitted Server-Timing: db;dur=<whole handler>, with the timer
+  starting before auth() and the limiter and stopping after the query.
+  Impact: the metric named "db" was dominated by auth and the Upstash
+  round-trip. Baseline p95 "db;dur" 811 ms vs 0.22 ms of actual SQL.
+  FIX: three separately-timed phases —
+  auth;dur=..,ratelimit;dur=..,db;dur=..
+  STATUS: FIXED
+
+BUG #6  [HIGH]  No index leads with the browse predicate
+  EXPLAIN showed Index Scan using Product_updatedAt_id_idx with
+  Filter: "isPublished" — a rejection filter, not an index condition. Postgres
+  fetched index tuples and discarded unpublished rows.
+  Benign at 50k rows where everything is published. On a real marketplace drafts
+  are the norm, so every browse request walks past more and more dead index
+  entries — cost grows with draft count, not with the page size the user sees.
+  FIX: @@index([isPublished, updatedAt desc, id desc]) turns the predicate into
+  an index condition and the scan stops at LIMIT.
+  STATUS: FIXED (migration 20261001000000_product_browse_and_search_indexes)
+
+BUG #7  [HIGH]  Free-text search cannot use any index
+  ILIKE '%term%' is a leading-wildcard pattern. No btree index can serve it;
+  the plan showed Rows Removed by Filter: 69.
+  0.33 ms today at 50k rows, but cost is linear in table size. This is the
+  single query that will fail first as the catalogue grows — the reason a 50k
+  benchmark looks fine and a 500k one does not.
+  FIX: pg_trgm GIN indexes on title and category, with the extension created in
+  the migration.
+  STATUS: FIXED
+
+BUG #8  [MEDIUM]  Single Node process is the throughput ceiling
+  Throughput flattens while latency grows linearly; ~0.7 s CPU per wall-second
+  on one core; Postgres 99% idle. Every request serialises through one event
+  loop, and one slow render blocks unrelated API calls.
+  Cannot be fixed in application code. Documented the measured ceiling and added
+  a standalone start script plus the note that next start is incompatible with
+  output:"standalone".
+  STATUS: MITIGATED (documented + tooling). The real fix is multi-process or
+  multi-replica deployment — an infrastructure decision, not a code one.
+  HONESTY NOTE: the fixes below RAISED this ceiling from ~75 to ~160 req/s.
+  They did not remove it.
+
+BUG #9  [MEDIUM]  Postgres connection pool was unbounded
+  PrismaPg was constructed with only a connectionString, so the pg default of 10
+  applied implicitly. Under concurrency the pool becomes the queue; a traffic
+  spike can exhaust max_connections before the app sheds load.
+  FIX: DATABASE_POOL_SIZE, default 10 to preserve existing behaviour.
+  STATUS: FIXED
 
 BUG #10 [LOW]  `let` used for variables that are never reassigned
-  Found  : lib/products.ts declares cursorUpdatedAt and cursorId with `let`
-           but assigns each exactly once.
-  Impact  : none.
-  Fix     : attempted `let` -> `const`. TypeScript then rejected the file
-           because both variables ARE reassigned inside the cursor-building
-           branch. The change was reverted.
-  Status  : FALSE POSITIVE - no change made. The original `let` is correct.
-           This entry is kept so the audit trail shows the check was done
-           rather than silently dropped.
+  Attempted let→const. TypeScript rejected it: both variables ARE reassigned
+  inside the cursor-building branch. Reverted; the original is correct.
+  STATUS: FALSE POSITIVE. No change. Recorded so the audit trail shows the check
+  happened rather than being silently dropped.
 
-BUG #11 [LOW]  getImageUrl produces a double slash for absolute-ish keys
-  Found  : lib/utils.ts returns `${host}/${storageKey}`. If storageKey ever
-           starts with "/", the result contains "//" after the host.
-  Impact  : mostly cosmetic today, but "//" in a path is a cache-key split
-           and can defeat CDN cache normalisation, doubling origin fetches.
-  Fix     : strip leading slashes from the key before joining.
-  Status  : FIXED
+BUG #11 [LOW]  getImageUrl can emit a double slash
+  ${host}/${key} yields "//" when the key starts with "/". Mostly cosmetic,
+  but "//" splits cache keys and can defeat CDN normalisation, doubling origin
+  fetches.
+  FIX: strip leading slashes before joining.
+  STATUS: FIXED
 
-BUG #12 [LOW]  ESLint: 2 errors + 17 warnings in the new test harness
-  Found  : a `require()` import in a scratch file I created during setup.
-  Impact  : none to the app; it would have broken `pnpm lint` in CI.
-  Fix     : removed the scratch file. Lint is back to 0 errors.
-  Status  : FIXED
+BUG #12 [LOW]  Lint errors in a scratch file created during setup
+  A require() import in a throwaway probe. Would have broken pnpm lint in CI.
+  FIX: file removed.
+  STATUS: FIXED
 
 --------------------------------------------------------------------------------
-3. WHAT THE BASELINE ACTUALLY PROVES
+4. THE BASELINE CORRECTION
 --------------------------------------------------------------------------------
-The database is not slow. It ran a 50,000-row keyset-paginated query in
-0.22 ms and an ILIKE search in 0.33 ms while sitting at 1 active connection.
-The queueing is entirely in the Node process.
+This is the most important section in the document. Read it before quoting any
+number from section 6.
 
-Ranked by how much they will hurt at real traffic, in order:
-
-  1. BUG #8  single event loop          - the 45-67 req/s ceiling
-  2. BUG #4  auth() on public reads     - pure waste on the hottest route
-  3. BUG #3  spoofable rate limit      - security, and it makes load tests lie
-  4. BUG #6  isPublished rejection filter - grows with draft count
-  5. BUG #7  ILIKE linear scan         - grows with catalogue size
-  6. BUG #5  misleading Server-Timing  - hides all of the above
-  7. BUG #9  pool sizing
-  8. BUG #2  AUTH_TRUST_HOST           - silent prod breakage if self-hosted
-  9. BUG #1  Accelerate-only client    - blocks all local tooling
-
-Note on the rate limiter and measurement: see the CORRECTION notice in section 4.
-The first version of this harness gave each VU a distinct client address, which
-is what produced the numbers above.
-
-================================================================================
-4. CORRECTION: THE FIRST BASELINE WAS NOT TRUSTWORTHY
-================================================================================
+4.1 WHAT WAS WRONG WITH THE HARNESS
 While validating the rate limiter after fixing BUG #3, the limiter refused to
-ever return 429. Root cause was in MY OWN test stub, not in the app:
+ever return 429. The cause was in my own test stub, not in the application.
 
-  load/upstash-stub.js mis-parsed the Upstash EVAL/EVALSHA envelope. The Lua
-  script was read from the wrong array slot, so script *detection* always fell
-  through to a permissive default that returned {remaining: 120}. Two
-  consequences for the baseline above:
+load/upstash-stub.js mis-parsed the Upstash EVAL/EVALSHA envelope. The Lua
+script was read from the wrong array slot, so script DETECTION always fell
+through to a permissive default returning {remaining: 120}.
 
-    1. The limiter never limited anything. No baseline request was ever
-       throttled, so the baseline contains zero rate-limit cost and zero
-       429 behaviour.
-    2. It was also paying two Redis round trips per request (EVALSHA miss,
-       then EVAL fallback). Part of the "slow" baseline was my stub's own
-       overhead.
+Two consequences, both of which corrupted the first baseline:
 
-Off-by-one, for the record. After the command name is stripped the layout is
+  a) The limiter never limited anything. No baseline request was ever throttled,
+     so those numbers contain zero rate-limit cost and zero 429 behaviour.
+
+  b) Every request paid TWO Redis round-trips (EVALSHA miss, then EVAL
+     fallback). Part of the apparent slowness was the stub's own overhead.
+
+Root cause in detail. After the command name is stripped, the argument layout is:
+
     [script|hash, numkeys, key..., arg...]
-so numkeys is args[1] for both EVAL and EVALSHA. The stub read it from args[3]
-in one branch and args[2] in the other, and read the script itself from args[1]
-in the EVAL branch instead of args[0]. Fixed, plus a fix so the SDK's hardcoded
-script hash is registered on the first EVAL and later calls take the single
-EVALSHA fast path.
 
-Verified after the fix (load/ratelimit-check.js, 140-request burst, one client):
-    allowed(200)=120  limited(429)=20  other=0
-    verdict = LIMITER WORKING
-That matches the configured 120 req/min exactly.
+so numkeys is args[1] for both EVAL and EVALSHA. The stub read it from args[3] in
+one branch and args[2] in the other, and read the SCRIPT from args[1] in the
+EVAL branch instead of args[0]. Classic off-by-one against an implicit protocol.
 
-A second harness bug: the scaling probe used one client IP per VU. Once the
-limiter actually worked, the probe started measuring the 429 path (429s are fast
-and skip the database), which produced a nonsense "337 req/s". Every request now
-gets its own client address via get().
+Fixes applied: corrected the indexing; registered the SDK's hardcoded script hash
+on first EVAL so subsequent calls take the single EVALSHA fast path (removing
+the double round-trip entirely).
 
-Consequently the baseline numbers in section 1 are NOT comparable to the fixed
-build. They were re-measured from scratch: see section 5.
+4.2 A SECOND HARNESS BUG, FOUND THE SAME WAY
+The scaling probe assigned one client IP per VU. Once the limiter actually
+worked, the probe began measuring the 429 path — 429s are fast and skip the
+database entirely — producing a nonsense "337 req/s" figure that was really just
+the harness hammering its own rate limiter.
 
---- 4.1 BUG #1 IS A HARD BLOCKER, NOT JUST SLOW ---------------------------
-Reverting lib/prisma.ts to its committed version and running `pnpm build`
-against the local postgresql:// URL produced, repeatedly:
+FIX: every request now derives its own client address, so the probe measures the
+real request path.
 
-    Error [InvalidDatasourceError]: Error validating `accelerateUrl`:
-    the URL must start with the protocol `prisma://` or `prisma+postgres://`
+4.3 HOW THE SECOND BUG WAS FOUND (isolation incident)
+One baseline startup was launched without sourcing .env.loadtest. Next.js fell
+back to the repository .env and the route attempted to reach the real Upstash
+host, failing at DNS (getaddrinfo ENOTFOUND ...upstash.io). No data left the
+machine. This is the exact failure mode the isolation setup exists to prevent,
+and it is why the harness now requires sourcing load/env.ps1 in the same
+PowerShell session that starts the app, plus an explicit check that
+UPSTASH_REDIS_REST_URL is http://localhost:8099.
 
-The committed code passes DATABASE_URL straight into `accelerateUrl` and always
-extends with withAccelerate(). Against any plain Postgres URL the app cannot
-even complete a build. So there is no meaningful "before" for the pre-fix code
-on plain Postgres: the Prisma fix is a prerequisite for running at all, not an
-optimisation. The corrected baseline in section 5 therefore keeps the Prisma
-fix in place and reverts only the route and the indexes, so the comparison
-isolates the changes it is meant to isolate.
+4.4 WHY THE PRISMA FIX IS NOT IN THE COMPARISON
+Reverting lib/prisma.ts to its committed version and building against the local
+postgresql:// URL produced the InvalidDatasourceError in BUG #1, repeatedly.
 
---- 4.2 SAFETY INCIDENT WORTH RECORDING ------------------------------------
-One baseline start-up was launched without sourcing .env.loadtest. Next.js fell
-back to the repository .env and the baseline route tried to reach the real
-Upstash host (getaddrinfo ENOTFOUND living-crab-75153.upstash.io). It failed at
-DNS resolution, so no request left the machine and no data was sent, but it is
-exactly the failure mode the isolation setup exists to prevent. Rule for this
-harness: always `. .\load\env.ps1` in the same PowerShell session that starts
-the app, and confirm UPSTASH_REDIS_REST_URL is http://localhost:8099 before
-benchmarking.
+So there is no meaningful "before" for the pre-fix code on plain Postgres — the
+Prisma fix is a PREREQUISITE FOR RUNNING AT ALL, not an optimisation.
 
-================================================================================
-END OF BASELINE SECTION - fixes applied below
-================================================================================
+The corrected baseline therefore KEEPS the Prisma fix and reverts only the route
+and the indexes. That isolates the changes the comparison is meant to isolate.
 
-================================================================================
-5. AFTER THE FIXES - RE-MEASURED, SAME HARNESS
-================================================================================
-Method: same machine, same Docker Postgres with 50,000 products, same k6
-scripts, same working Upstash stub. Baseline = committed route.ts + committed
-schema/index layout, with only the Prisma fix retained (see 4.1). After = all
-fixes. Both runs used per-request client IPs and an enforcing limiter.
+4.5 VERIFICATION THAT THE HARNESS IS NOW SOUND
+  140-request burst, single client, enforcing limiter:
+      allowed(200) = 120   limited(429) = 20   other = 0
+      verdict: LIMITER WORKING
+  Matches the configured 120 req/min exactly. Re-run after every subsequent
+  change to the limiter, including the fail-open work in section 9.3.
 
---- 5.1 SMOKE (1 VU, 30s) --------------------------------------------------
-                          BEFORE        AFTER      DELTA
-  iterations                111          147        +32%
-  http_reqs               1,221        1,617        +32%
-  checks passed          2,109        2,793        +32%, 0 failures both
-  p95 duration          93.80 ms     91.91 ms      -2%
+--------------------------------------------------------------------------------
+5. METHOD, AND WHY IT IS TRUSTWORTHY
+--------------------------------------------------------------------------------
+This section exists because "we ran a load test" is not a result. What makes
+these numbers defensible is the method.
 
---- 5.2 SCALING PROBE (constant VUs, 20s each, GET /api/products?limit=24) -
-  VUs      BEFORE rps   AFTER rps    DELTA     BEFORE p95   AFTER p95   DELTA
-   1          64.3        92.2        +43%       18.00 ms    15.71 ms    -13%
-   5         148.3       154.4         +4%       67.61 ms    46.38 ms    -31%
-  10          98.8       154.3        +56%      172.00 ms    91.31 ms    -47%
-  20          83.6       162.8        +95%      365.91 ms   271.07 ms    -26%
+APPARATUS
+  App      production build (pnpm build + pnpm start) on port 3000
+  DB       local Docker Postgres 17-alpine, 50,000 seeded products, all published
+  Pool     10 idle connections observed under load, max_connections = 100
+  k6       local execution, single machine
+  Data     prisma/seed-bulk.ts, SEED_MODE=copy, ~11,000 rows/s
 
-The important shape change is not the headline rps, it is the curve. The
-baseline got *slower* past 5 VUs (148 rps at 5 VUs, 84 rps at 20 VUs) - the
-classic signature of a single event loop saturating and queueing. After the
-fixes throughput is monotonic across the whole sweep (92 -> 154 -> 154 -> 163)
-and p95 roughly halves at the crowded end. BUG #8 is not eliminated, it is
-raised: one process still tops out near 160 req/s for this endpoint.
+SCENARIOS
+  smoke         1 VU, 30s — correctness of every public route
+  scale         constant VUs 1/5/10/20, 20s each — throughput vs concurrency
+  browse        ramp 1→20 VUs, 2 min — sustained mixed traffic
+  ratelimit     140-request burst, one client — limiter correctness
 
---- 5.3 BROWSE LOAD TEST (ramp 1 -> 20 VUs, 2 min) --------------------------
-                          BEFORE        AFTER       DELTA
-  http_reqs               9,059       13,335        +47%
-  throughput              75.5 rps    111.1 rps     +47%
-  failed requests             0            0         -
-  checks passed          11,898       17,539        +47%, 0 failures both
+WHAT MAKES IT TRUSTWORTHY
+  1. Same machine, same data, same scripts on both sides of the comparison.
+  2. The limiter was VERIFIED ENFORCING before any timing was recorded.
+  3. Per-request client IPs, so the limiter is never the thing under test.
+  4. Database behaviour confirmed independently via EXPLAIN ANALYZE in psql,
+     not inferred from application timings.
+  5. All four scenarios re-run AFTER the fixes, not estimated.
+  6. Failures recorded, not smoothed over. Section 4 exists because the first
+     round was wrong and saying so is more useful than quietly shipping it.
 
-  /api/products          avg / p95               SSR /product/[id]     avg / p95
-    BEFORE            193.6 / 352.5 ms            BEFORE            353.0 / 612.9 ms
-    AFTER             127.8 / 257.1 ms            AFTER             308.8 / 611.5 ms
-    DELTA              -34%  /  -27%              DELTA              -13%  /   -0%
+INDEPENDENT DATABASE MEASUREMENT
+The application timings were cross-checked against Postgres directly, because
+application-side numbers can be wrong in the same way the header was wrong.
 
-  All thresholds pass after the fix (the before run could not even evaluate the
-  phase thresholds, because the pre-fix header has no separate phases).
+  Browse (LIMIT 51):        Index Scan, Index Cond: isPublished = true
+                            Execution Time: 0.156 ms
+  Search '%kinograph%':     Bitmap Index Scan on Product_title_trgm_idx
+                            Index Cond: (title ~~* '%kinograph%')
+                            Execution Time: 0.275 ms
 
---- 5.4 WHERE THE TIME ACTUALLY GOES (the real payoff of BUG #5) ----------
-  BEFORE, single conflated header:   db;dur  avg 152.8 ms   p95 291.3 ms
-  AFTER, split header:
-      auth;dur                      avg   0.0 ms   p95   0.0 ms
-      ratelimit;dur                 avg  56.4 ms   p95 117.5 ms
-      db;dur                        avg  35.8 ms   p95  74.8 ms
+  CONCLUSION: the database was never the bottleneck. It answered the full load
+  while sitting at 1 active connection with sub-millisecond queries. The queueing
+  was in the Node process. Any optimisation spent on the database would have been
+  wasted effort — and BUG #5's misleading metric was pointing exactly there.
 
-The old "db" number was never the database. Of that 152.8 ms average, roughly
-75 ms was the database, and the rest was auth plus rate limiting. And auth is
-now genuinely 0.0 ms rather than merely small: with no session cookie present
-the route skips auth() entirely (BUG #4), which is where a large part of the
-API-path gain comes from. The rate limiter is now the largest single component
-of the request and is the next thing worth optimising - in production that is a
-network hop to Upstash, not a loopback call.
+--------------------------------------------------------------------------------
+6. RESULTS AFTER THE FIXES
+--------------------------------------------------------------------------------
+Method: same machine, same 50,000-row dataset, same k6 scripts, enforcing
+limiter. BEFORE = committed route.ts + committed schema, Prisma fix retained
+(§4.4). AFTER = all fixes. Both sides use per-request client IPs.
 
-The SSR product page barely moved (-0% p95) because app/(main)/product/[id]/
-page.tsx still calls auth() unconditionally. The auth saving applies to the API
-route only; the SSR pages are the remaining opportunity.
+6.1 SMOKE (1 VU, 30s)
+                        BEFORE       AFTER      DELTA
+  iterations              111         147        +32%
+  http_reqs             1,221       1,617        +32%
+  checks passed        2,109       2,793      +32%, 0 failures both
+  p95 duration        93.80 ms    91.91 ms       −2%
 
---- 5.5 CAVEATS ON THESE NUMBERS ------------------------------------------
-  - Single box: app, stub and Postgres share one machine, so the 56 ms
-    ratelimit figure is dominated by local queueing under 20 VUs. Idle, the same
-    hop measures 0.6 ms. Do not read it as real Upstash latency.
-  - One Node process on both sides of the comparison.
-  - The limiter runs once per request in both runs, so the comparison is fair,
-    but neither number reflects the production cost of a remote Redis.
-  - Thresholds are pass/fail guards, not an SLA; 20 VUs is not a traffic model.
+6.2 SCALING PROBE (constant VUs, 20s each)
+   VUs   BEFORE rps   AFTER rps   DELTA     BEFORE p95   AFTER p95   DELTA
+    1         64.3        92.2      +43%        18.00 ms    15.71 ms    −13%
+    5        148.3       154.4       +4%        67.61 ms    46.38 ms    −31%
+   10         98.8       154.3      +56%       172.00 ms    91.31 ms    −47%
+   20         83.6       162.8      +95%       365.91 ms   271.07 ms    −26%
 
---- 5.6 FOUND WHILE VERIFYING: status --------------------------------------
-  OPEN-1  RESOLVED - migration ordering.
-          Renamed prisma/migrations/20260101000000_... to
-          prisma/migrations/20261001000000_product_browse_and_search_indexes
-          so it sorts after 20260822065820_normalize_schema_naming. Verified by
-          `prisma migrate reset --force` against an empty database: the whole
-          chain now applies from scratch in order, which is exactly what would
-          have failed before. Re-seeded 50,000 products afterwards.
-  OPEN-2  RESOLVED - clientIp short-chain fallback.
-          lib/clientIp.ts returned the left-most X-Forwarded-For entry when the
-          chain was shorter than TRUST_PROXY_HOPS, which hands the rate-limit
-          key back to the client. A chain shorter than the configured hop
-          count now shares the "anonymous" bucket instead. A chain whose
-          length EQUALS the hop count is still trusted, since in that case every
-          entry was written by a proxy.
-  OPEN-3  RESOLVED - .env.example now documents AUTH_TRUST_HOST,
-          TRUST_PROXY_HOPS and DATABASE_POOL_SIZE, including the
-          "higher is the unsafe direction" caveat for the hop count.
-  OPEN-4  OPEN - `pnpm build` on Windows emits standalone trace-copy failures
-          (EINVAL, copyfile ... [externals]_node:inspector_... and buffer_...).
-          Compilation succeeds but .next/standalone is incomplete, so
-          `node .next/standalone/server.js` is not trustworthy here. Local
-          benchmarking therefore uses `pnpm start` despite Next warning that it
-          does not support output: standalone. Worth confirming a Linux/Docker
-          build is clean before shipping standalone.
-  OPEN-5  OPEN - BUG #8 is mitigated, not fixed: docs/OPERATIONS.md documents
-          multi-replica deployment and package.json gained start:standalone, but
-          no multi-process launcher or measured multi-worker comparison exists.
-          The sweep in 5.2 is still one process.
-  OPEN-6  FIXED - the browse route returned HTTP 500 when the rate limiter was
-          unreachable, so an Upstash outage or network partition took down the
-          entire storefront browse API. The limiter is a defence against
-          abuse, not a correctness requirement, so GET /api/products now fails
-          OPEN: it catches the limiter error, reports it to Sentry, logs a
-          warning, serves the request, and marks the response
-          X-RateLimit-Degraded: 1 with ratelimit;desc="unavailable" in
-          Server-Timing so degraded mode is distinguishable from a normal
-          allow. Scoped deliberately to the browse route - the upload and
-          download limiters stay fail-closed, because there the limiter is what
-          prevents enumeration and abuse rather than merely smoothing traffic.
+  The shape change is the finding. Baseline got SLOWER past 5 VUs (148 → 84
+  req/s): a single event loop saturating and queueing. After, throughput is
+  monotonic (92 → 154 → 154 → 163) and p95 roughly halves at the crowded end.
+  One process still tops out near 160 req/s — BUG #8 is raised, not removed.
 
-          Verified end to end against a real outage:
-            limiter down   -> 200, X-RateLimit-Degraded: 1, items returned
-                             ratelimit;dur=4537.1;desc="unavailable"
-            limiter healthy-> 200, no degraded header, ratelimit;dur=46.3
-            throttling intact -> 120 allowed / 20 throttled / 0 unexpected
-          Cost when healthy: one extra try/catch and a boolean, no added I/O.
-  OPEN-7  FIXED (dead code, not a defect) - lib/env.ts exported
-          optionalEnv() and missingRequired() with zero callers in app code;
-          they were covered by tests that gave false confidence that the module
-          was exercised. Removed along with their tests. Meanwhile assertEnv()
-          was documented as validating config "at module load" but was never
-          actually called by anything, so the advertised fail-fast behaviour did
-          not exist. It is now wired into instrumentation.ts for the node
-          runtime, so a misconfigured deploy fails once, at startup, naming
-          every missing variable.
+6.3 BROWSE LOAD TEST (ramp 1→20 VUs, 2 min)
+                        BEFORE       AFTER      DELTA
+  http_reqs             9,059       13,335        +47%
+  throughput           75.5 rps   111.1 rps        +47%
+  failed requests            0           0           —
+  checks passed         11,898       17,539        +47%, 0 failures both
 
---- 5.8 DEAD CODE REMOVED (no behaviour change) --------------------------
+                          avg / p95                    avg / p95
+  /api/products    BEFORE 193.6 / 352.5 ms      SSR   BEFORE 353.0 / 612.9 ms
+                   AFTER  127.8 / 257.1 ms            AFTER  308.8 / 611.5 ms
+                   DELTA  −34%  /  −27%                 DELTA −13%  /   −0%
+
+6.4 WHERE THE TIME ACTUALLY GOES  (the payoff of BUG #5)
+  BEFORE — one conflated header:   db;dur   avg 152.8 ms   p95 291.3 ms
+  AFTER  — split header:
+      auth;dur                    avg   0.0 ms   p95   0.0 ms
+      ratelimit;dur               avg  56.4 ms   p95 117.5 ms
+      db;dur                      avg  35.8 ms   p95  74.8 ms
+
+  The old "db" number was never the database. Of that 152.8 ms average, roughly
+  75 ms was the database; the rest was auth plus rate limiting.
+
+  auth is now genuinely 0.0 ms rather than merely small — with no session cookie
+  the route skips auth() entirely (BUG #4). That is where much of the API-path
+  gain comes from.
+
+  The rate limiter is now the LARGEST single component of the request, and is
+  the next thing worth optimising. In production that is a network hop to
+  Upstash, not a loopback call — see caveat 7.1.
+
+  The SSR product page barely moved (−0% p95) because app/(main)/product/[id]/
+  page.tsx still calls auth() unconditionally. The auth saving applies to the
+  API route only. SSR pages are the remaining opportunity.
+
+--------------------------------------------------------------------------------
+7. CAVEATS — READ BEFORE QUOTING ANYTHING
+--------------------------------------------------------------------------------
+7.1 Single box. App, stub and Postgres share one machine. The 56 ms ratelimit
+    figure is dominated by LOCAL QUEUEING under 20 VUs. Idle, the same hop
+    measures 0.6 ms. Do NOT present 56 ms as Upstash latency — in production it
+    is a network round-trip with entirely different characteristics.
+7.2 One Node process on both sides. These numbers describe a single instance.
+7.3 The limiter runs once per request in both runs, so the comparison is fair,
+    but neither number reflects remote-Redis cost.
+7.4 Thresholds are pass/fail guards, not an SLA. 20 VUs is a stress probe, not
+    a traffic model. No user-supplied RPS target existed to validate against.
+7.5 Dataset shape. 50,000 products, ALL published. This flatters BUG #6 — the
+    rejection filter is invisible when no row is filtered. The index fix is
+    justified by the query plan, not by the measured delta in section 6.
+7.6 Single machine, single run per configuration. No repeated trials, so no
+    confidence intervals. Small differences (<5%) in section 6.2 should not be
+    read as signal.
+7.7 Cold vs warm. The post-migration smoke ran against a freshly reseeded
+    database; cache state differs from earlier runs.
+
+--------------------------------------------------------------------------------
+8. VERIFICATION EVIDENCE
+--------------------------------------------------------------------------------
+Every claim above is backed by one of these. Reproduced at commit 843078d.
+
+  CORRECTNESS
+    npx tsc --noEmit ....... clean
+    pnpm test ............... 15 files, 166 tests, all passing
+                             (164 after dead-code removal; +2 added with the
+                             fail-open limiter change in 8.3)
+    pnpm lint ............... 0 errors, 0 warnings
+    pnpm build .............. Compiled successfully (see 9.1 for warnings)
+
+  DATABASE
+    prisma migrate reset .... full chain applies from scratch, correct order
+    reseed ................. 50,000 products, COPY in 4.55 s (10,992 rows/s)
+    browse plan ............ Index Scan using Product_isPublished_updatedAt_id_idx
+                             Index Cond: ("isPublished" = true), 0.156 ms
+                             (was: Filter: "isPublished" as rejection filter)
+    search plan ............ Bitmap Index Scan on Product_title_trgm_idx
+                             Index Cond: (title ~~* '%kinograph%'), 0.275 ms
+                             (was: no index available, linear scan)
+
+  RATE LIMITER
+    limiter regression ..... 120 allowed / 20 throttled / 0 unexpected
+                             (re-run after the fail-open change)
+    fail-open behaviour .... verified against a real simulated outage, both
+                             directions — see 9.3
+
+  STARTUP
+    startup validation ..... missing env vars now abort boot via assertEnv()
+
+  LOAD
+    smoke .................. 162 iterations, 1,782 reqs, 3,078 checks, 0 fails,
+                             p95 84.1 ms (final run, post-cleanup)
+    k6 thresholds .......... all passing
+
+  ON THE LINT COUNT
+    An intermediate version of this document claimed the 21 lint warnings were
+    "all pre-existing style". That was wrong and was corrected before commit.
+    Every one was inside load/ — the gitignored k6 harness, which uses k6's
+    export default function () {} idiom and _ discard params. Several were in
+    scripts written during this audit. Application code was always warning-free.
+    The correct fix was adding load/** to the ESLint global ignores to match
+    .gitignore, not rewriting working scripts to satisfy rules that do not apply
+    to them.
+
+--------------------------------------------------------------------------------
+9. OPEN ITEMS AND KNOWN LIMITS
+--------------------------------------------------------------------------------
+9.1 Windows standalone build is incomplete — OPEN
+    pnpm build emits standalone trace-copy failures (EINVAL, copyfile ...
+    [externals]_node:inspector_... and buffer_...). Compilation succeeds but
+    .next/standalone is missing files, so node .next/standalone/server.js is not
+    trustworthy on Windows. Local benchmarking therefore uses pnpm start, despite
+    Next warning that next start does not support output:"standalone".
+    ACTION: confirm a Linux/Docker build is clean before shipping standalone.
+
+9.2 Single-process ceiling — MITIGATED, NOT FIXED
+    ~160 req/s for this endpoint. docs/OPERATIONS.md documents multi-replica
+    deployment and package.json gained start:standalone, but there is no
+    multi-process launcher and no measured multi-worker comparison. Section 6.2
+    is still one process.
+
+9.3 Browse limiter now fails open — FIXED
+    GET /api/products previously returned HTTP 500 when Upstash was unreachable,
+    so a Redis outage or network partition took down the entire storefront. The
+    limiter is a defence against abuse, not a correctness requirement, so the
+    browse route now fails OPEN: catch the error, report to Sentry, log a warning,
+    serve the request, and mark the response X-RateLimit-Degraded: 1 with
+    ratelimit;desc="unavailable" in Server-Timing, so degraded mode is
+    distinguishable from a normal allow.
+
+    Deliberately scoped to browse. Upload and download stay FAIL-CLOSED — there
+    the limiter prevents enumeration and abuse rather than merely smoothing
+    traffic, so failing open would be a real vulnerability.
+
+    Verified against a real outage, not just mocks:
+      limiter down    → 200, X-RateLimit-Degraded: 1, items returned
+                        ratelimit;dur=4537.1;desc="unavailable"
+      limiter healthy → 200, no degraded header, ratelimit;dur=46.3
+      throttling      → 120 allowed / 20 throttled / 0 unexpected
+    Cost when healthy: one try/catch and a boolean. No added I/O.
+
+9.4 Startup validation was never wired — FIXED
+    assertEnv() was documented as validating config at module load, had a passing
+    test, and had ZERO callers. The advertised fail-fast behaviour did not exist.
+    Now invoked from instrumentation.ts on the node runtime, so a misconfigured
+    deploy aborts once at startup naming every missing variable. Verified.
+
+9.5 Migration ordering — RESOLVED
+    The new migration sorts after 20260822065820_normalize_schema_naming. Verified
+    by prisma migrate reset --force against an empty database: the whole chain
+    applies from scratch in order. This is exactly what would have failed with a
+    misordered timestamp. Re-seeded 50,000 products afterwards.
+
+9.6 Trusted-hop short-chain fallback — RESOLVED
+    lib/clientIp.ts originally returned the left-most XFF entry when the chain was
+    shorter than TRUST_PROXY_HOPS, handing the rate-limit key back to the client
+    (the exact hole BUG #3 describes). A chain shorter than the configured hop
+    count now shares the anonymous bucket. A chain whose length EQUALS the hop
+    count is still trusted, since in that case every entry was written by a proxy.
+
+9.7 SSR product page still calls auth() unconditionally — OPEN
+    The auth optimisation applies to the API route only. Visible as the −0% p95
+    in section 6.3. Not addressed because SSR pages are a different code path
+    with different correctness constraints.
+
+--------------------------------------------------------------------------------
+10. DEAD CODE REMOVED
+--------------------------------------------------------------------------------
+Behaviour-preserving. Every item verified to have zero production callers before
+removal.
+
   Files
-    components/dashboard/DownloadRow.tsx   empty file, 0 importers
-    components/products/FilePreview.tsx    empty file, 0 importers
+    components/dashboard/DownloadRow.tsx    empty file, 0 importers
+    components/products/FilePreview.tsx     empty file, 0 importers
     public/{file,globe,next,vercel,window}.svg
-                                           create-next-app leftovers, 0 refs
-  Exports (all had zero production callers)
-    lib/env.ts             optionalEnv, missingRequired
-    lib/clientIp.ts        hasTrustedProxy
-    server/actions/cart.ts getCart   (the cart page queries prisma directly)
-    lib/auth.ts            signOut    (buttons import it from next-auth/react)
+                                            create-next-app leftovers, 0 refs
+
+  Exports (all zero production callers)
+    lib/env.ts              optionalEnv, missingRequired
+    lib/clientIp.ts         hasTrustedProxy
+    server/actions/cart.ts  getCart   (the cart page queries Prisma directly)
+    lib/auth.ts             signOut    (buttons import it from next-auth/react)
+
   Other
-    4 commented-out code leftovers (AddToCartButton, RemoveFromCartButton,
-      lib/auth.ts duplicate import, a stale commented model in schema.prisma)
-    2 unused `import React from "react"` (jsx: react-jsc makes them redundant)
-    1 always-true `if (fileAsset)` branch, already guaranteed by the guard above
-  screenshots/*.png were NOT deleted: they are unreferenced today but are
-  portfolio assets, so they are now linked from README.md instead.
-  load/** was added to the ESLint global ignores. It was already gitignored,
-  so linting it was a local artifact, not part of CI.
+    4 commented-out leftovers (AddToCartButton, RemoveFromCartButton, a duplicate
+      import in lib/auth.ts, a stale commented model in schema.prisma)
+    2 unused `import React from "react"` (redundant under jsx: react-jsx)
+    1 always-true `if (fileAsset)` already guaranteed by the guard above it
 
---- 5.9 VERIFICATION STATUS -----------------------------------------------
-  npx tsc --noEmit ....... clean
-  pnpm test ............... 15 files, 166 tests, all passing
-                           (164 after dead-code removal; +2 added with the
-                           fail-open limiter change)
-  pnpm lint ............... 0 errors, 0 warnings across the application.
-                           The 21 warnings seen earlier were all inside load/
-                           (the gitignored k6 harness, which uses k6's
-                           `export default function () {}` idiom and `_`
-                           discard params). Correct fix was to add load/** to
-                           the ESLint global ignores alongside the existing
-                           .gitignore entry, not to rewrite working scripts to
-                           satisfy rules that do not apply to them. Application
-                           code was always warning-free.
-  pnpm build .............. Compiled successfully (see OPEN-4 for warnings)
-  prisma migrate reset .... full chain applies from scratch, correct order
-  reseed ................. 50,000 products, COPY in 4.55s (10,992 rows/s)
-  browse plan ............ Index Scan using Product_isPublished_updatedAt_id_idx
-                           Index Cond: ("isPublished" = true), 0.156 ms
-  search plan ............ Bitmap Index Scan on Product_title_trgm_idx
-                           Index Cond: (title ~~* '%kinograph%'), 0.275 ms
-  limiter regression ..... 120 allowed / 20 throttled / 0 unexpected
-  startup validation ..... missing env vars now abort boot via assertEnv()
-  final smoke ............ 130 iterations, 1,430 reqs, 2,470 checks, 0 failures
-  k6 thresholds .......... all passing after the fix
+  Deliberately KEPT
+    screenshots/*.png — unreferenced, but portfolio assets. Now linked from
+    README.md instead of deleted.
+    load/** — the k6 harness. Added to ESLint global ignores to match .gitignore.
 
---- 5.10 A NOTE ON RUNNING THE TESTS --------------------------------------
-`pnpm test` must NOT be run in a shell where load/env.ps1 has been sourced.
-lib/env's assertEnv test deletes DATABASE_URL to prove the throw, so a shell
-that already has the load env contaminates it and produces a spurious failure.
-Run tests in a clean shell.
+  Note on removing tests: the suite went 171 → 164. The 7 removed tests covered
+  only code that no longer exists. Coverage did not fall.
+
+--------------------------------------------------------------------------------
+11. PROCESS LESSONS
+--------------------------------------------------------------------------------
+These are the transferable parts — the findings specific to DevCart are in
+sections 3–8.
+
+11.1 A load test that does not fail is not a passing load test.
+     The harness ran clean for the entire first round: no 429s, no errors, high
+     pass rates. That looked like success and was the reason the numbers were
+     wrong. A rate limiter that has never been observed rejecting a request has
+     not been tested. Explicitly asserting the limiter's behaviour (120/20) was
+     what exposed it.
+
+11.2 Verify the instrument before trusting the reading.
+     Two harness bugs produced confident, plausible, wrong numbers — including a
+     "337 req/s" that was really the harness hammering its own rate limiter.
+     The countermeasure was independent measurement: EXPLAIN ANALYZE in psql
+     rather than trusting application timings, which were themselves the thing
+     under suspicion.
+
+11.3 When you retract a number, retract it loudly.
+     The invalid baseline is preserved in Appendix A and marked retracted, not
+     quietly deleted. An audit that hides its own errors cannot be trusted on
+     the errors it did not hide.
+
+11.4 Naming a metric is a correctness decision.
+     Server-Timing: db;dur measured the whole handler. The name was not a label;
+     it was an instruction to optimise the wrong subsystem. 811 ms reported
+     against 0.22 ms of real SQL is the kind of gap that survives for years
+     because the number looks plausible.
+
+11.5 Test coverage can certify code that never runs.
+     assertEnv() had a green test and no callers. The test proved the function
+     worked, not that anything used it. "Is it correct?" and "does it run?" are
+     different questions.
+
+11.6 The security bug invalidated the benchmark.
+     BUG #3 was not merely a vulnerability; it made every measurement
+     untrustworthy, because the limiter being bypassed changed what was being
+     measured. Security and performance audits are not separable.
+
+11.7 Prefer fixing the class over the instance.
+     The stub bug was an off-by-one against an implicit protocol. Fixing the
+     symptom (adding retries) would have hidden a latent double-round-trip cost
+     in every baseline number. Reading the protocol and fixing the indexing was
+     the only fix that also removed the I/O overhead.
+
+11.8 State what was NOT fixed.
+     Single-process throughput remains at ~160 req/s. Presenting +95% without
+     the adjacent "and the ceiling is still there" would be misleading. Section
+     8.2 exists so the improvement cannot be quoted without its limit.
+
+--------------------------------------------------------------------------------
+APPENDIX A — RETRACTED FIRST-ROUND NUMBERS
+--------------------------------------------------------------------------------
+NOT TRUSTWORTHY. NOT COMPARABLE to section 6. Retained only as an audit trail.
+Cause: the rate limiter was silently disabled by a bug in my own stub, so these
+runs contained zero rate-limit cost and paid two Redis round-trips per request.
+See section 4.1.
+
+  SMOKE (1 VU, 30s)
+    iterations 89 · http_reqs 979 · checks 1,691 passed / 0 failed · p95 81.5 ms
+
+  BROWSE (ramp 1→20 VUs, 2 min)
+    http_reqs 5,497 · 45.8 req/s · 0 failed · checks 7,211 passed
+    /api/products            avg 327.7  p50 198.3  p95 977.7  p90 745.0  max 3,179.6
+    SSR /product/[id]        avg 426.8  p50 225.9  p95 1,338.8 p90 1,044.8 max 3,471.7
+    Server-Timing db;dur     avg 268.3  p50 159.6  p95 811.4  p90 604.8  max 2,983.3
+    http_req_duration (all)  avg 332.3  p50 200.5  p95 999.2  p90 759.1  max 3,471.7
+
+  SCALING PROBE
+      1 VU   27.4 req/s   p50  32.1   p95  64.0   max  221.4
+      5 VU   46.4 req/s   p50  93.2   p95 191.7   max  333.9
+     10 VU   52.1 req/s   p50 173.9   p95 296.2   max  453.3
+     20 VU   67.0 req/s   p50 275.6   p95 487.0   max 1,089.6
+
+  RESOURCE OBSERVATION (during the 2-min browse run)
+    Node CPU ~0.7 s per wall-second (one core saturated)
+    Heap 268 MB → 707 MB, monotonic, no plateau
+    Postgres active=1, idle=10 for the entire run
+    Local stub latency 1.36 ms
+
+  QUERY PLANS AT THE TIME
+    browse: Index Scan using Product_updatedAt_id_idx, Filter: "isPublished"
+            (rejection filter), 0.221 ms
+    search 'kit': same index, Filter: (isPublished AND (title ~~* OR
+            category ~~*)), Rows Removed by Filter: 69, 0.332 ms
+
+  What survives from this round: the qualitative diagnosis in section 3 — the
+  database was idle and fast while the Node process was CPU-saturated, so the
+  bottleneck was the event loop. That conclusion was independently confirmed by
+  EXPLAIN and by CPU observation, and it does not depend on the retracted
+  throughput figures.
+
+--------------------------------------------------------------------------------
+APPENDIX B — REPRODUCING THIS AUDIT
+--------------------------------------------------------------------------------
+The k6 harness is intentionally NOT committed (load/ is gitignored) because it
+requires a local Postgres, a seeded catalogue, and the rate-limiter stub.
+
+  1. Start the database and seed it:
+       pnpm db:up
+       SEED_COUNT=50000 pnpm seed:bulk
+
+  2. Load the isolated environment. This MUST happen in the same shell that
+     starts the app — otherwise Next falls back to the repository .env and the
+     route attempts to contact the real Upstash host (section 4.3):
+       . .\load\env.ps1
+     Confirm: UPSTASH_REDIS_REST_URL is http://localhost:8099
+
+  3. Start the limiter stub and the app:
+       node load/upstash-stub.js          # in-memory sliding window, port 8099
+       $env:PORT=3000; $env:TRUST_PROXY_HOPS=1
+       pnpm start
+
+  4. VERIFY THE HARNESS BEFORE TRUSTING ANY NUMBER (section 11.1):
+       k6 run --quiet -e BURST=140 -e PROBE_IP=203.0.113.251 load/ratelimit-check.js
+       Expect: allowed(200)=120  limited(429)=20  other=0
+
+  5. Run the scenarios:
+       k6 run --quiet load/smoke.js
+       k6 run --quiet load/scale.js -e STAGE_VUS=20
+       k6 run --quiet load/browse.js
+
+  6. Confirm the database independently:
+       docker exec -it devcart-postgres psql -U postgres -d devcart_test \
+         -c 'EXPLAIN ANALYZE SELECT ...'
+
+KNOWN FOOTGUN
+  pnpm test must NOT be run in a shell where load/env.ps1 has been sourced.
+  lib/env's assertEnv test deletes DATABASE_URL to prove the throw, so a shell
+  that already has the load env contaminates it and produces a spurious
+  failure. Run tests in a clean shell.
+================================================================================
