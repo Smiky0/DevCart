@@ -24,7 +24,6 @@ function RemoveFromCart({ userId, cartItemId }: { userId?: string; cartItemId: s
 
         const result = await removeFromCart(cartItemId);
         setLoading(false);
-        // alert(result.message);
         if (result.success) {
             toast.success(result.message);
         } else {

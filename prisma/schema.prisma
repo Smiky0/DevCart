@@ -103,9 +103,19 @@ model Product {
     purchaseItems PurchaseItem[]
 
     // keyset pagination indexes: browse all / filter by category,
-    // both ordered by most recently updated first
-    @@index([updatedAt(sort: Desc), id(sort: Desc)])
-    @@index([category, updatedAt(sort: Desc), id(sort: Desc)])
+    // both ordered by most recently updated first.
+    //
+    // The browse query always filters `isPublished = TRUE`, so the published
+    // flag leads these indexes. Without it Postgres applies the predicate as a
+    // rejection filter after the index scan and has to walk past every
+    // unpublished row, which gets worse as the draft count grows.
+    @@index([isPublished, updatedAt(sort: Desc), id(sort: Desc)])
+    @@index([isPublished, category, updatedAt(sort: Desc), id(sort: Desc)])
+    // trigram index so `ILIKE '%term%'` search is index-backed. A leading
+    // wildcard can never use a btree index, so without this the search path
+    // degrades linearly with table size.
+    @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "Product_title_trgm_idx")
+    @@index([category(ops: raw("gin_trgm_ops"))], type: Gin, map: "Product_category_trgm_idx")
 }
 
 // the Secure File (Hidden from public)
@@ -169,14 +179,3 @@ model CartItem {
     cart      Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
     product   Product @relation(fields: [productId], references: [id])
 }
-
-// model Product{
-// 	id			String @id @default(cuid())
-// 	title		String
-// 	description	String
-// 	price 		Int
-// 	imageUrl	String
-// 	category	String
-
-// 	createdAt	DateTime @default(now())
-// }

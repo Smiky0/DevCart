@@ -10,22 +10,6 @@ async function getSessionUserId(): Promise<string | null> {
     return session?.user?.id ?? null;
 }
 
-// get current user cart
-export async function getCart() {
-    const userId = await getSessionUserId();
-    if (!userId) {
-        return null;
-    }
-    return await prisma.cart.findUnique({
-        where: { userId },
-        include: {
-            items: {
-                include: { product: true },
-            },
-        },
-    });
-}
-
 // add item to cart
 export async function addToCart(productId: string) {
     const userId = await getSessionUserId();

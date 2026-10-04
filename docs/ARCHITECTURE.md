@@ -133,7 +133,7 @@ The shop's _first_ page is server-rendered in `app/(main)/(shop)/page.tsx`, whic
 
 ## 6. Auth
 
-`lib/auth.ts` exposes NextAuth v5 (`handlers`, `auth`, `signIn`, `signOut`) with the Prisma adapter and GitHub + Google OAuth providers. The `session` callback copies `session.userId` onto `session.user.id` so every route can identify the current user.
+`lib/auth.ts` exposes NextAuth v5 (`handlers`, `auth`, `signIn`) with the Prisma adapter and GitHub + Google OAuth providers. `signOut` is not re-exported because the sign-out button uses the client-side helper from `next-auth/react`. The `session` callback copies `session.userId` onto `session.user.id` so every route can identify the current user.
 
 - Server actions and route handlers call `auth()` and short-circuit with 401 when `user.id` is absent.
 - `lib/env.ts` treats `AUTH_SECRET` as required (it doubles as the cursor-signing fallback).
@@ -177,7 +177,7 @@ Two S3-compatible buckets:
 
 ## 9. Reliability & Error Handling
 
-- **Fail-fast config:** `lib/env.ts` validates required variables at module load (build/startup), replacing silent `!` assertions. `assertEnv()` / `requiredEnv()` / `optionalEnv()` / `missingRequired()`.
+- **Fail-fast config:** `lib/env.ts` validates required variables at startup. `assertEnv()` runs once from `instrumentation.ts` and throws a single error naming every missing variable; `requiredEnv()` guards individual reads. No silent `!` assertions.
 - **Server actions** return `{ success, message }` with **generic** user-facing messages; internal details go to `console.error`. Actual error messages are never concatenated into client responses.
 - **Sentry** is wired across client, server, and edge runtimes; unexpected 5xx in the products route is captured.
 - **Stripe webhook** validates signatures and returns 5xx on processing failure for Stripe retry.

@@ -28,35 +28,10 @@ vi.mock("@/lib/prisma", () => ({
 
 vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
 
-import { addToCart, getCart, removeFromCart } from "@/server/actions/cart";
+import { addToCart, removeFromCart } from "@/server/actions/cart";
 
 const userId = "user-1";
 const productId = "product-1";
-
-describe("getCart", () => {
-    it("returns the cart with items and products for the session user", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-        const cart = { id: "cart-1", items: [] };
-        mocks.cartFindUnique.mockResolvedValue(cart);
-
-        const result = await getCart();
-
-        expect(result).toBe(cart);
-        expect(mocks.cartFindUnique).toHaveBeenCalledWith({
-            where: { userId },
-            include: { items: { include: { product: true } } },
-        });
-    });
-
-    it("returns null for unauthenticated users without touching the db", async () => {
-        mocks.auth.mockResolvedValue(null);
-
-        const result = await getCart();
-
-        expect(result).toBeNull();
-        expect(mocks.cartFindUnique).not.toHaveBeenCalled();
-    });
-});
 
 describe("addToCart", () => {
     beforeEach(() => {

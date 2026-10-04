@@ -1,6 +1,5 @@
 import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/ssr";
 import Link from "next/link";
-import React from "react";
 
 function Footer() {
     return (

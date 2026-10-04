@@ -204,12 +204,11 @@ export default function NewProductPage() {
         // Append cover images as JSON
         formData.append("images", JSON.stringify(coverImages.map((img) => img.key)));
 
-        // Append file asset data as hidden fields
-        if (fileAsset) {
-            formData.append("fileName", fileAsset.fileName);
-            formData.append("fileSize", String(fileAsset.fileSize));
-            formData.append("storageKey", fileAsset.storageKey);
-        }
+        // Append file asset data as hidden fields.
+        // `fileAsset` is already known to be non-null by the guard above.
+        formData.append("fileName", fileAsset.fileName);
+        formData.append("fileSize", String(fileAsset.fileSize));
+        formData.append("storageKey", fileAsset.storageKey);
 
         startTransition(async () => {
             const result = await addProduct(formData);

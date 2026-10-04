@@ -53,6 +53,7 @@ describe("GET /api/products", () => {
     afterEach(() => {
         vi.restoreAllMocks();
         vi.useRealTimers();
+        delete process.env.TRUST_PROXY_HOPS;
     });
 
     it("returns the product page with monitoring headers", async () => {
@@ -63,7 +64,11 @@ describe("GET /api/products", () => {
         expect(body.items).toEqual(validPage.items);
         expect(body.nextCursor).toBeNull();
         expect(res.headers.get("cache-control")).toBe("no-store");
-        expect(res.headers.get("server-timing")).toMatch(/^db;dur=/);
+        // Each phase is reported separately so db;dur means the database only.
+        const timing = res.headers.get("server-timing") ?? "";
+        expect(timing).toMatch(/auth;dur=[\d.]+/);
+        expect(timing).toMatch(/ratelimit;dur=[\d.]+/);
+        expect(timing).toMatch(/db;dur=[\d.]+/);
         expect(mocks.listProducts).toHaveBeenCalledWith({
             cursor: null,
             category: "Icons",
@@ -84,8 +89,37 @@ describe("GET /api/products", () => {
         expect(mocks.listProducts).not.toHaveBeenCalled();
     });
 
-    it("falls back to the client IP for anonymous rate limiting", async () => {
-        mocks.auth.mockResolvedValue(null);
+    it("fails open when the limiter itself errors, reporting to Sentry", async () => {
+        // An unreachable limiter must not take browsing down. The request is
+        // served, the failure is reported, and degraded mode is advertised.
+        const boom = new Error("fetch failed");
+        mocks.browseLimit.mockRejectedValue(boom);
+
+        const res = await GET(makeRequest());
+
+        expect(res.status).toBe(200);
+        expect(mocks.listProducts).toHaveBeenCalled();
+        expect(res.headers.get("X-RateLimit-Degraded")).toBe("1");
+        expect(res.headers.get("Server-Timing")).toContain('desc="unavailable"');
+        expect(mocks.sentryCapture).toHaveBeenCalledWith(boom, {
+            tags: { component: "ratelimit", limiter: "browse" },
+        });
+    });
+
+    it("does not advertise degraded mode when the limiter is healthy", async () => {
+        mocks.browseLimit.mockResolvedValue({ success: true });
+
+        const res = await GET(makeRequest());
+
+        expect(res.status).toBe(200);
+        expect(res.headers.get("X-RateLimit-Degraded")).toBeNull();
+        expect(res.headers.get("Server-Timing")).not.toContain("unavailable");
+    });
+
+    it("ignores a forged x-forwarded-for when no proxy is trusted", async () => {
+        // The whole header is client-controlled, so it must not influence the
+        // bucket key. Rotating it must not be a way to bypass the limiter.
+        delete process.env.TRUST_PROXY_HOPS;
 
         await GET(
             new NextRequest("http://localhost:3000/api/products", {
@@ -93,7 +127,45 @@ describe("GET /api/products", () => {
             }),
         );
 
-        expect(mocks.browseLimit).toHaveBeenCalledWith("203.0.113.7");
+        expect(mocks.browseLimit).toHaveBeenCalledWith("anonymous");
+    });
+
+    it("uses the rightmost hop when exactly one proxy is trusted", async () => {
+        process.env.TRUST_PROXY_HOPS = "1";
+
+        await GET(
+            new NextRequest("http://localhost:3000/api/products", {
+                // The client forged the left-hand entries; the proxy appended
+                // the real peer on the right.
+                headers: { "x-forwarded-for": "203.0.113.7, 70.41.3.18" },
+            }),
+        );
+
+        expect(mocks.browseLimit).toHaveBeenCalledWith("70.41.3.18");
+    });
+
+    it("prefers the session user over any address header", async () => {
+        process.env.TRUST_PROXY_HOPS = "1";
+        mocks.auth.mockResolvedValue({ user: { id: "user-1" } });
+
+        await GET(
+            new NextRequest("http://localhost:3000/api/products", {
+                headers: {
+                    "x-forwarded-for": "203.0.113.7",
+                    cookie: "authjs.session-token=abc",
+                },
+            }),
+        );
+
+        expect(mocks.browseLimit).toHaveBeenCalledWith("user-1");
+    });
+
+    it("skips auth() entirely when no session cookie is present", async () => {
+        mocks.auth.mockClear();
+
+        await GET(makeRequest("?limit=6"));
+
+        expect(mocks.auth).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -143,7 +215,7 @@ describe("GET /api/products", () => {
 
         expect(res.status).toBe(200);
         expect(warn).toHaveBeenCalledWith(
-            expect.stringContaining("slow /api/products query"),
+            expect.stringContaining("slow /api/products request"),
         );
         // fast queries stay silent
         warn.mockClear();

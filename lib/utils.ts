@@ -5,7 +5,11 @@
 export function getImageUrl(storageKey: string): string {
     const host = process.env.NEXT_PUBLIC_IMAGE_HOST;
     if (!host) return storageKey;
-    return `${host}/${storageKey}`;
+    // Trim leading slashes so a key like "/uploads/x.png" cannot produce
+    // "https://host//uploads/x.png". A doubled slash is a distinct cache key
+    // in front of a CDN, so it silently doubles origin fetches.
+    const key = storageKey.replace(/^\/+/, "");
+    return `${host.replace(/\/+$/, "")}/${key}`;
 }
 
 /**

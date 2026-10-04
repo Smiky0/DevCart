@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertEnv, missingRequired, optionalEnv, requiredEnv } from "@/lib/env";
+import { assertEnv, requiredEnv } from "@/lib/env";
 
 describe("lib/env", () => {
     describe("requiredEnv", () => {
@@ -20,30 +20,6 @@ describe("lib/env", () => {
             process.env.DEVCART_TEST_VAR = "   ";
             expect(() => requiredEnv("DEVCART_TEST_VAR")).toThrow();
             delete process.env.DEVCART_TEST_VAR;
-        });
-    });
-
-    describe("optionalEnv", () => {
-        it("returns the value when set", () => {
-            process.env.DEVCART_OPT = "x";
-            expect(optionalEnv("DEVCART_OPT")).toBe("x");
-            delete process.env.DEVCART_OPT;
-        });
-
-        it("returns undefined when missing or blank", () => {
-            expect(optionalEnv("DEVCART_MISSING")).toBeUndefined();
-            process.env.DEVCART_OPT = "";
-            expect(optionalEnv("DEVCART_OPT")).toBeUndefined();
-            delete process.env.DEVCART_OPT;
-        });
-    });
-
-    describe("missingRequired", () => {
-        it("includes required vars that are absent", () => {
-            const missing = missingRequired();
-            expect(Array.isArray(missing)).toBe(true);
-            expect(missing).toContain("DATABASE_URL");
-            expect(missing).not.toContain("CURSOR_SECRET");
         });
     });
 

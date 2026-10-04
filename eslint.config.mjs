@@ -14,6 +14,10 @@ const eslintConfig = defineConfig([
         "next-env.d.ts",
         // Test tooling output:
         "coverage/**",
+        // Local-only k6 harnesses (gitignored). These use k6's
+        // `export default function () {}` idiom and `_` discard params,
+        // which do not match the app's lint rules.
+        "load/**",
     ]),
 ]);
 

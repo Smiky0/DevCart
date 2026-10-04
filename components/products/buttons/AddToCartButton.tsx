@@ -36,7 +36,6 @@ function AddToCartButton({ userId, productId }: { userId?: string; productId: st
         else {
             toast.error(result.message);
         }
-        // alert(result.message);
     };
 
     return (

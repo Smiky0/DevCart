@@ -41,6 +41,16 @@ const SPEC: EnvSpec = {
         "AUTH_GITHUB_SECRET",
         "AUTH_GOOGLE_ID",
         "AUTH_GOOGLE_SECRET",
+        // REQUIRED when self-hosting (non-Vercel). Without it NextAuth throws
+        // UntrustedHost on every auth() call, which makes auth-gated pages
+        // render an error shell with HTTP 200 instead of redirecting.
+        "AUTH_TRUST_HOST",
+        // Number of proxies that append to X-Forwarded-For before this app.
+        // 0 (default) means the header is ignored for rate-limit keying,
+        // because a client can forge it. See lib/clientIp.ts.
+        "TRUST_PROXY_HOPS",
+        // pg driver pool size for the non-Accelerate path. Default 10.
+        "DATABASE_POOL_SIZE",
         // image host for public R2 objects
         "NEXT_PUBLIC_IMAGE_HOST",
         // cursor signing secret — falls back to AUTH_SECRET
@@ -62,7 +72,13 @@ const SPEC: EnvSpec = {
 
 const env: Record<string, string | undefined> = process.env;
 
-/** Throws at startup if any required variable is absent. */
+/**
+ * Throws at startup if any required variable is absent.
+ *
+ * Called from `instrumentation.ts` on the node runtime, so a misconfigured
+ * deploy fails once with every missing name listed, rather than mid-request in
+ * whichever route happens to read a variable first.
+ */
 export function assertEnv(): void {
     const required = new Set(
         SPEC.required.filter((k) => {
@@ -84,22 +100,4 @@ export function requiredEnv(key: string): string {
     const value = env[key];
     if (value !== undefined && value.trim() !== "") return value;
     throw new Error(`Missing required environment variable: ${key}`);
-}
-
-/** Return an optional variable's value, or undefined. */
-export function optionalEnv(key: string): string | undefined {
-    const value = env[key];
-    return value === undefined || value.trim() === "" ? undefined : value;
-}
-
-/**
- * Standalone check for tooling entrypoints (seeders, benchmarks) that must
- * run with a reduced variable set — e.g. a seeder only needs the database
- * URL, not Stripe secrets. Returns the list of missing required vars.
- */
-export function missingRequired(): string[] {
-    return SPEC.required.filter((k) => {
-        const v = env[k];
-        return v === undefined || v.trim() === "";
-    });
 }

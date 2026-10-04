@@ -45,3 +45,6 @@ next-env.d.ts
 
 # Uploaded files
 public/uploads/
+
+# k6 load testing (local only)
+/load/
