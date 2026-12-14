@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 let currentTestClient: PrismaClient | null = null;
+vi.mock("next/server", () => ({ after: vi.fn() }));
 vi.mock("@/lib/prisma", () => ({
     get default() {
         if (!currentTestClient) {
@@ -133,7 +134,9 @@ describe.skipIf(!TEST_DATABASE_URL)("purchase flow (real database)", () => {
     afterAll(async () => {
         if (!prisma) return;
         await prisma.emailOutbox.deleteMany({ where: { recipient: buyerEmail } });
+        await prisma.cart.deleteMany({ where: { userId: buyerId } });
         await prisma.purchase.deleteMany({ where: { buyerId } });
+        await prisma.fileAsset.deleteMany({ where: { product: { sellerId } } });
         await prisma.product.deleteMany({ where: { sellerId } });
         await prisma.category.deleteMany({
             where: { id: categoryId, products: { none: {} } },
@@ -149,7 +152,9 @@ describe.skipIf(!TEST_DATABASE_URL)("purchase flow (real database)", () => {
         expect(snapshot.cartId).toBe(cartId);
         expect(snapshot.lines).toHaveLength(2);
         expect(snapshot.lines.every((line) => !line.issue)).toBe(true);
-        expect(snapshot.lines.map((line) => line.price).sort()).toEqual([501, 1999]);
+        expect(snapshot.lines.map((line) => line.price).sort((a, b) => a - b)).toEqual([
+            501, 1999,
+        ]);
     });
 
     it("fulfills a paid session, clears the cart, and grants access", async () => {
