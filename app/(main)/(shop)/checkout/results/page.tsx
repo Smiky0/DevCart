@@ -21,9 +21,6 @@ export default async function CheckoutResultsPage({
         return redirect("/cart");
     }
 
-    // Fulfillment itself is handled by the /api/webhooks/stripe endpoint;
-    // this page only shows the outcome of the payment.
-
     return (
         <div className="py-16 text-center animate-fade-in-up">
             {paid ? (

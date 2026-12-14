@@ -1,25 +1,46 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-    auth: vi.fn(),
+    getSessionUser: vi.fn(),
+    signInAnonymous: vi.fn(),
+    guestLimit: vi.fn(),
+    headers: vi.fn(),
+    productFindUnique: vi.fn(),
+    purchaseItemFindFirst: vi.fn(),
+    cartUpsert: vi.fn(),
     cartFindUnique: vi.fn(),
-    cartCreate: vi.fn(),
-    cartItemFindFirst: vi.fn(),
     cartItemCreate: vi.fn(),
     cartItemDeleteMany: vi.fn(),
     revalidatePath: vi.fn(),
 }));
 
-vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
+vi.mock("@/lib/auth/session", () => ({
+    getSessionUser: mocks.getSessionUser,
+}));
+
+vi.mock("@/lib/auth", () => ({
+    auth: { api: { signInAnonymous: mocks.signInAnonymous } },
+}));
+
+vi.mock("@/lib/ratelimit", () => ({
+    guestSessionRatelimit: { limit: mocks.guestLimit },
+}));
+
+vi.mock("next/headers", () => ({ headers: mocks.headers }));
 
 vi.mock("@/lib/prisma", () => ({
     default: {
+        product: {
+            findUnique: mocks.productFindUnique,
+        },
+        purchaseItem: {
+            findFirst: mocks.purchaseItemFindFirst,
+        },
         cart: {
+            upsert: mocks.cartUpsert,
             findUnique: mocks.cartFindUnique,
-            create: mocks.cartCreate,
         },
         cartItem: {
-            findFirst: mocks.cartItemFindFirst,
             create: mocks.cartItemCreate,
             deleteMany: mocks.cartItemDeleteMany,
         },
@@ -35,81 +56,163 @@ const productId = "product-1";
 
 describe("addToCart", () => {
     beforeEach(() => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-        mocks.cartCreate.mockResolvedValue({ id: "cart-new" });
+        vi.clearAllMocks();
+        mocks.getSessionUser.mockResolvedValue({ id: userId });
+        mocks.headers.mockResolvedValue(new Headers());
+        mocks.guestLimit.mockResolvedValue({ success: true });
+        mocks.signInAnonymous.mockResolvedValue({ user: { id: "guest-1" } });
+        mocks.productFindUnique.mockResolvedValue({
+            sellerId: "seller-1",
+            isPublished: true,
+        });
+        mocks.purchaseItemFindFirst.mockResolvedValue(null);
+        mocks.cartUpsert.mockResolvedValue({ id: "cart-1" });
+        mocks.cartItemCreate.mockResolvedValue({ id: "cart-item-1" });
     });
 
-    it("rejects unauthenticated users", async () => {
-        mocks.auth.mockResolvedValue(null);
+    it("creates an anonymous session for guests and adds the item", async () => {
+        mocks.getSessionUser.mockResolvedValue(null);
+        const requestHeaders = new Headers();
+        mocks.headers.mockResolvedValue(requestHeaders);
+
+        const result = await addToCart(productId);
+
+        expect(mocks.guestLimit).toHaveBeenCalledWith("anonymous");
+        expect(mocks.signInAnonymous).toHaveBeenCalledWith({ headers: requestHeaders });
+        expect(mocks.cartUpsert).toHaveBeenCalledWith({
+            where: { userId: "guest-1" },
+            create: { userId: "guest-1" },
+            update: {},
+            select: { id: true },
+        });
+        expect(result).toEqual({
+            success: true,
+            status: "added",
+            message: "Item added to your cart.",
+        });
+    });
+
+    it("rejects guests when the guest-session rate limit is exceeded", async () => {
+        mocks.getSessionUser.mockResolvedValue(null);
+        mocks.guestLimit.mockResolvedValue({ success: false });
 
         const result = await addToCart(productId);
 
         expect(result).toEqual({
             success: false,
+            status: "unauthenticated",
             message: "Not authenticated.",
         });
-        expect(mocks.cartFindUnique).not.toHaveBeenCalled();
-        expect(mocks.revalidatePath).not.toHaveBeenCalled();
+        expect(mocks.signInAnonymous).not.toHaveBeenCalled();
+        expect(mocks.productFindUnique).not.toHaveBeenCalled();
     });
 
-    it("adds an item to an existing cart and revalidates /cart", async () => {
-        mocks.cartFindUnique.mockResolvedValue({ id: "cart-1" });
-        mocks.cartItemFindFirst.mockResolvedValue(null);
-        mocks.cartItemCreate.mockResolvedValue({ id: "ci-1" });
+    it("rejects guests when anonymous sign-in fails", async () => {
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.getSessionUser.mockResolvedValue(null);
+        mocks.signInAnonymous.mockRejectedValue(new Error("auth down"));
 
         const result = await addToCart(productId);
 
         expect(result).toEqual({
-            success: true,
-            status: "added",
-            message: "Item added.",
+            success: false,
+            status: "unauthenticated",
+            message: "Not authenticated.",
+        });
+        expect(mocks.productFindUnique).not.toHaveBeenCalled();
+        expect(mocks.revalidatePath).not.toHaveBeenCalled();
+    });
+
+    it("rejects a product that no longer exists", async () => {
+        mocks.productFindUnique.mockResolvedValue(null);
+
+        const result = await addToCart(productId);
+
+        expect(result).toEqual({
+            success: false,
+            status: "not-found",
+            message: "This product no longer exists.",
+        });
+        expect(mocks.cartItemCreate).not.toHaveBeenCalled();
+    });
+
+    it("rejects an unpublished product", async () => {
+        mocks.productFindUnique.mockResolvedValue({
+            sellerId: "seller-1",
+            isPublished: false,
+        });
+
+        const result = await addToCart(productId);
+
+        expect(result.status).toBe("unavailable");
+        expect(mocks.cartItemCreate).not.toHaveBeenCalled();
+    });
+
+    it("rejects the seller's own product", async () => {
+        mocks.productFindUnique.mockResolvedValue({
+            sellerId: userId,
+            isPublished: true,
+        });
+
+        const result = await addToCart(productId);
+
+        expect(result.status).toBe("own-product");
+        expect(mocks.cartItemCreate).not.toHaveBeenCalled();
+    });
+
+    it("rejects a product the buyer already owns", async () => {
+        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "purchase-item-1" });
+
+        const result = await addToCart(productId);
+
+        expect(result.status).toBe("owned");
+        expect(mocks.cartItemCreate).not.toHaveBeenCalled();
+    });
+
+    it("creates the cart when missing and adds the item", async () => {
+        const result = await addToCart(productId);
+
+        expect(mocks.cartUpsert).toHaveBeenCalledWith({
+            where: { userId },
+            create: { userId },
+            update: {},
+            select: { id: true },
         });
         expect(mocks.cartItemCreate).toHaveBeenCalledWith({
             data: { cartId: "cart-1", productId },
         });
-        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart", "page");
+        expect(result).toEqual({
+            success: true,
+            status: "added",
+            message: "Item added to your cart.",
+        });
+        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart");
     });
 
-    it("creates a cart first when the user has none, then adds the item", async () => {
-        mocks.cartFindUnique.mockResolvedValue(null);
-        mocks.cartItemFindFirst.mockResolvedValue(null);
-        mocks.cartItemCreate.mockResolvedValue({ id: "ci-1" });
-
-        const result = await addToCart(productId);
-
-        expect(mocks.cartCreate).toHaveBeenCalledWith({ data: { userId } });
-        expect(mocks.cartItemFindFirst).toHaveBeenCalledWith({
-            where: { productId, cartId: "cart-new" },
-        });
-        expect(mocks.cartItemCreate).toHaveBeenCalledWith({
-            data: { cartId: "cart-new", productId },
-        });
-        expect(result.success).toBe(true);
-    });
-
-    it("reports 'exist' without creating a duplicate cart item", async () => {
-        mocks.cartFindUnique.mockResolvedValue({ id: "cart-1" });
-        mocks.cartItemFindFirst.mockResolvedValue({ id: "ci-existing" });
+    it("treats a unique-constraint violation as an existing item", async () => {
+        mocks.cartItemCreate.mockRejectedValue(
+            Object.assign(new Error("Unique constraint"), { code: "P2002" }),
+        );
 
         const result = await addToCart(productId);
 
         expect(result).toEqual({
             success: true,
             status: "exist",
-            message: "Item already exists in your cart!",
+            message: "This item is already in your cart.",
         });
-        expect(mocks.cartItemCreate).not.toHaveBeenCalled();
     });
 
-    it("returns failure when creating the cart item throws", async () => {
-        mocks.cartFindUnique.mockResolvedValue({ id: "cart-1" });
-        mocks.cartItemFindFirst.mockRejectedValue(new Error("db down"));
+    it("returns a generic failure for unexpected errors", async () => {
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.cartItemCreate.mockRejectedValue(new Error("db down"));
 
         const result = await addToCart(productId);
 
         expect(result).toEqual({
             success: false,
-            message: "Unable to add item to your cart!",
+            status: "error",
+            message: "Unable to add item to your cart.",
         });
         expect(mocks.revalidatePath).not.toHaveBeenCalled();
     });
@@ -117,62 +220,65 @@ describe("addToCart", () => {
 
 describe("removeFromCart", () => {
     beforeEach(() => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+        vi.clearAllMocks();
+        mocks.getSessionUser.mockResolvedValue({ id: userId });
+        mocks.cartFindUnique.mockResolvedValue({ id: "cart-1" });
+        mocks.cartItemDeleteMany.mockResolvedValue({ count: 1 });
     });
 
     it("rejects unauthenticated users", async () => {
-        mocks.auth.mockResolvedValue(undefined);
+        mocks.getSessionUser.mockResolvedValue(null);
 
-        const result = await removeFromCart("ci-1");
+        const result = await removeFromCart("cart-item-1");
 
-        expect(result).toEqual({
-            success: false,
-            message: "Not authenticated.",
-        });
+        expect(result).toEqual({ success: false, message: "Not authenticated." });
         expect(mocks.cartItemDeleteMany).not.toHaveBeenCalled();
-    });
-
-    it("removes an item that belongs to the user's cart", async () => {
-        mocks.cartFindUnique.mockResolvedValue({ id: "cart-1" });
-        mocks.cartItemDeleteMany.mockResolvedValue({ count: 1 });
-
-        const result = await removeFromCart("ci-1");
-
-        expect(result).toEqual({
-            success: true,
-            message: "Item removed from cart!",
-        });
-        expect(mocks.cartItemDeleteMany).toHaveBeenCalledWith({
-            where: { id: "ci-1", cartId: "cart-1" },
-        });
-        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart", "page");
     });
 
     it("fails when the user has no cart", async () => {
         mocks.cartFindUnique.mockResolvedValue(null);
 
-        const result = await removeFromCart("ci-1");
+        const result = await removeFromCart("cart-item-1");
 
-        expect(result.success).toBe(false);
+        expect(result).toEqual({ success: false, message: "Cart not found." });
         expect(mocks.cartItemDeleteMany).not.toHaveBeenCalled();
     });
 
-    it("fails when nothing was deleted (item not in user's cart)", async () => {
-        mocks.cartFindUnique.mockResolvedValue({ id: "cart-1" });
+    it("fails when the item is not in the user's cart", async () => {
         mocks.cartItemDeleteMany.mockResolvedValue({ count: 0 });
 
-        const result = await removeFromCart("ci-other");
+        const result = await removeFromCart("cart-item-1");
 
-        expect(result.success).toBe(false);
-        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart", "page");
+        expect(result).toEqual({
+            success: false,
+            message: "This item is not in your cart.",
+        });
+        expect(mocks.revalidatePath).not.toHaveBeenCalled();
     });
 
-    it("still revalidates /cart on unexpected errors", async () => {
+    it("removes an item owned by the user's cart", async () => {
+        const result = await removeFromCart("cart-item-1");
+
+        expect(mocks.cartItemDeleteMany).toHaveBeenCalledWith({
+            where: { id: "cart-item-1", cartId: "cart-1" },
+        });
+        expect(result).toEqual({
+            success: true,
+            message: "Item removed from your cart.",
+        });
+        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart");
+    });
+
+    it("returns a generic failure for unexpected errors", async () => {
+        vi.spyOn(console, "error").mockImplementation(() => {});
         mocks.cartFindUnique.mockRejectedValue(new Error("db down"));
 
-        const result = await removeFromCart("ci-1");
+        const result = await removeFromCart("cart-item-1");
 
-        expect(result.success).toBe(false);
-        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart", "page");
+        expect(result).toEqual({
+            success: false,
+            message: "Unable to remove item from your cart.",
+        });
+        expect(mocks.revalidatePath).not.toHaveBeenCalled();
     });
 });

@@ -7,7 +7,6 @@ const SECRET = "test-cursor-secret";
 
 describe("cursor signing", () => {
     const originalCursorSecret = process.env.CURSOR_SECRET;
-    const originalNextAuthSecret = process.env.NEXTAUTH_SECRET;
 
     beforeEach(() => {
         process.env.CURSOR_SECRET = SECRET;
@@ -16,9 +15,6 @@ describe("cursor signing", () => {
     afterEach(() => {
         if (originalCursorSecret === undefined) delete process.env.CURSOR_SECRET;
         else process.env.CURSOR_SECRET = originalCursorSecret;
-
-        if (originalNextAuthSecret === undefined) delete process.env.NEXTAUTH_SECRET;
-        else process.env.NEXTAUTH_SECRET = originalNextAuthSecret;
     });
 
     it("round-trips a valid payload", () => {
@@ -46,9 +42,20 @@ function craft(payloadObject: unknown, secret = SECRET): string {
 }
 
 describe("decodeCursor rejects tampered or malformed cursors", () => {
+    const originalCursorSecret = process.env.CURSOR_SECRET;
+    const originalAuthSecret = process.env.AUTH_SECRET;
+
     beforeEach(() => {
         process.env.CURSOR_SECRET = SECRET;
-        delete process.env.NEXTAUTH_SECRET;
+        delete process.env.AUTH_SECRET;
+    });
+
+    afterEach(() => {
+        if (originalCursorSecret === undefined) delete process.env.CURSOR_SECRET;
+        else process.env.CURSOR_SECRET = originalCursorSecret;
+
+        if (originalAuthSecret === undefined) delete process.env.AUTH_SECRET;
+        else process.env.AUTH_SECRET = originalAuthSecret;
     });
 
     it.each([null, undefined, 123, "", "garbage", "v1.onlybody", "v2.abc.def"])(
@@ -65,8 +72,6 @@ describe("decodeCursor rejects tampered or malformed cursors", () => {
     });
 
     it("rejects a tampered payload re-signed by an attacker", () => {
-        // attacker flips the id but can't produce a valid signature
-        // without the secret
         const cursor = encodeCursor(payload);
         const [, , originalSig] = cursor.split(".");
         const attackerBody = Buffer.from(
@@ -87,9 +92,9 @@ describe("decodeCursor rejects tampered or malformed cursors", () => {
         expect(decodeCursor(craft({ u: payload.u, i: "x".repeat(65) }))).toBeNull();
     });
 
-    it("accepts cursors signed via the NEXTAUTH_SECRET fallback", () => {
+    it("accepts cursors signed via the AUTH_SECRET fallback", () => {
         delete process.env.CURSOR_SECRET;
-        process.env.NEXTAUTH_SECRET = "fallback-secret";
+        process.env.AUTH_SECRET = "fallback-secret";
         expect(decodeCursor(encodeCursor(payload))).toEqual(payload);
     });
 });

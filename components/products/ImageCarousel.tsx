@@ -48,7 +48,6 @@ export default function ImageCarousel({ images, alt }: ImageCarouselProps) {
 
     return (
         <div className="relative group">
-            {/* Main image */}
             <div className="relative aspect-4/3 overflow-hidden rounded-2xl bg-surface-alt border border-border/60 shadow-lg shadow-foreground/15">
                 <AnimatePresence initial={false} custom={direction} mode="popLayout">
                     <motion.div
@@ -71,7 +70,6 @@ export default function ImageCarousel({ images, alt }: ImageCarouselProps) {
                     </motion.div>
                 </AnimatePresence>
 
-                {/* Navigation arrows */}
                 {hasMultiple && (
                     <>
                         <button
@@ -95,7 +93,6 @@ export default function ImageCarousel({ images, alt }: ImageCarouselProps) {
                     </>
                 )}
 
-                {/* Counter badge */}
                 {hasMultiple && (
                     <div className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-sm text-white text-xs font-medium">
                         {current + 1} / {images.length}
@@ -103,7 +100,6 @@ export default function ImageCarousel({ images, alt }: ImageCarouselProps) {
                 )}
             </div>
 
-            {/* Thumbnail strip */}
             {hasMultiple && (
                 <div className="flex gap-2 mt-3 overflow-x-auto pb-1">
                     {images.map((img, i) => (

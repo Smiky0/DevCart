@@ -1,7 +1,6 @@
 export default function DashboardLoading() {
     return (
         <div className="py-6">
-            {/* Header skeleton */}
             <div className="flex items-center justify-between mb-8">
                 <div>
                     <div className="skeleton h-9 w-56 mb-2"></div>
@@ -10,7 +9,6 @@ export default function DashboardLoading() {
                 <div className="skeleton h-10 w-36 rounded-xl"></div>
             </div>
 
-            {/* Stats cards skeleton */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-10">
                 {[1, 2, 3].map((i) => (
                     <div
@@ -23,10 +21,8 @@ export default function DashboardLoading() {
                 ))}
             </div>
 
-            {/* Table header skeleton */}
             <div className="skeleton h-6 w-40 mb-4"></div>
 
-            {/* Table rows skeleton */}
             <div className="space-y-3">
                 {[1, 2, 3, 4].map((i) => (
                     <div

@@ -10,8 +10,10 @@ const MAX_QUERY_LENGTH = 100;
 export interface ProductPage {
     items: {
         id: string;
+        slug: string;
         title: string;
         category: string;
+        categorySlug: string;
         price: number;
         images: string[];
     }[];
@@ -27,28 +29,37 @@ export interface ListProductsParams {
 
 interface ProductRow {
     id: string;
+    slug: string;
     title: string;
     category: string;
+    categorySlug: string;
     price: number;
     images: string[];
     updatedAt: Date;
 }
 
-/** Escape LIKE wildcards so user input can't inject % or _ patterns. */
+export interface CatalogCategory {
+    name: string;
+    slug: string;
+}
+
+export async function listCategories(): Promise<CatalogCategory[]> {
+    return prisma.category.findMany({
+        where: {
+            products: {
+                some: { isPublished: true, archivedAt: null },
+            },
+        },
+        orderBy: { name: "asc" },
+        select: { name: true, slug: true },
+        cacheStrategy: { ttl: 60, swr: 15 },
+    });
+}
+
 function escapeLike(term: string): string {
     return term.replace(/[\\%_]/g, "\\$&");
 }
 
-/**
- * Keyset ("cursor") pagination over products, ordered by
- * (updatedAt DESC, id DESC) to match the composite browse indexes.
- *
- * Uses PostgreSQL's row-value comparison `(updated_at, id) < (...)`,
- * which performs a single index seek regardless of depth (EXPLAIN shows
- * an Index Only Scan with zero filtered rows). The equivalent Prisma
- * OR-emulation forces a full index scan + filter, so this one query is
- * intentionally raw; all values are bound parameters.
- */
 export async function listProducts({
     cursor,
     category,
@@ -71,28 +82,30 @@ export async function listProducts({
 
     const cursorSql =
         cursorUpdatedAt && cursorId
-            ? Prisma.sql`AND ("updatedAt", "id") < (${cursorUpdatedAt}, ${cursorId})`
+            ? Prisma.sql`AND (p."updatedAt", p."id") < (${cursorUpdatedAt}, ${cursorId})`
             : Prisma.empty;
 
     const categorySql = category
-        ? Prisma.sql`AND "category" = ${category}`
+        ? Prisma.sql`AND (c."slug" = ${category} OR c."name" = ${category})`
         : Prisma.empty;
 
     const term = q ? escapeLike(q.slice(0, MAX_QUERY_LENGTH)) : null;
     const searchSql = term
-        ? Prisma.sql`AND ("title" ILIKE ${`%${term}%`} ESCAPE '\\' OR "category" ILIKE ${`%${term}%`} ESCAPE '\\')`
+        ? Prisma.sql`AND (p."title" ILIKE ${`%${term}%`} ESCAPE '\\' OR c."name" ILIKE ${`%${term}%`} ESCAPE '\\')`
         : Prisma.empty;
 
-    // fetch one extra row to detect whether another page exists cheaply
     const rows = await prisma.$queryRaw<ProductRow[]>(
         Prisma.sql`
-            SELECT "id", "title", "category", "price", "images", "updatedAt"
-            FROM "Product"
-            WHERE "isPublished" = TRUE
+            SELECT p."id", p."slug", p."title", c."name" AS "category",
+                   c."slug" AS "categorySlug", p."price", p."images", p."updatedAt"
+            FROM "Product" p
+            JOIN "Category" c ON c."id" = p."categoryId"
+            WHERE p."isPublished" = TRUE
+                AND p."archivedAt" IS NULL
                 ${cursorSql}
                 ${categorySql}
                 ${searchSql}
-            ORDER BY "updatedAt" DESC, "id" DESC
+            ORDER BY p."updatedAt" DESC, p."id" DESC
             LIMIT ${take + 1}
         `,
     );
@@ -102,13 +115,17 @@ export async function listProducts({
     const last = items[items.length - 1];
 
     return {
-        items: items.map(({ id, title, category, price, images }) => ({
-            id,
-            title,
-            category,
-            price,
-            images,
-        })),
+        items: items.map(
+            ({ id, slug, title, category, categorySlug, price, images }) => ({
+                id,
+                slug,
+                title,
+                category,
+                categorySlug,
+                price,
+                images,
+            }),
+        ),
         nextCursor:
             hasNextPage && last
                 ? encodeCursor({

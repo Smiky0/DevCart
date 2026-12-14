@@ -1,49 +1,14 @@
-/**
- * Bulk product seeder for large-dataset testing (200k+ rows).
- *
- * ⚠️ ISOLATED BY DESIGN: this script only ever touches a LOCAL PostgreSQL
- * instance (the docker-compose one by default). It refuses remote hosts so
- * it can never truncate your hosted/production database.
- *
- * Target resolution order:
- *   1. SEED_DATABASE_URL   (explicit override, still must be local)
- *   2. TEST_DATABASE_URL
- *   3. postgresql://postgres:postgres@localhost:5432/devcart_test
- *
- * Start the database first:  pnpm db:up
- *
- * Modes (SEED_MODE env, default "copy"):
- *   copy  - PostgreSQL COPY FROM STDIN via pg-copy-streams (~seconds)
- *   batch - Prisma createMany in chunks (baseline for the benchmark)
- *   bench - runs BOTH on a fresh table each time and prints a comparison
- *
- * Options:
- *   SEED_COUNT          total products to insert        (default 200000)
- *   SEED_SELLERS        number of seller users to create (default 200)
- *   SEED_CHUNK_COPY     rows per COPY write             (default 1000)
- *   SEED_CHUNK_BATCH    rows per createMany batch       (default 2000)
- *   SEED_CHUNK_DELAY_MS pause between chunks            (default 0)
- *
- * Usage: pnpm db:up && pnpm seed:bulk
- */
 import "dotenv/config";
 import { PrismaClient } from "../lib/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { from as copyFrom } from "pg-copy-streams";
 import type { Client } from "pg";
+import { DEFAULT_CATEGORIES } from "../lib/categories";
 
-/** The isolated docker-compose database used by seeding and benchmarks. */
 const DEFAULT_LOCAL_URL = "postgresql://postgres:postgres@localhost:5432/devcart_test";
 
-// hosts considered safe for destructive bulk operations
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
-/**
- * Resolve + validate the target connection string.
- * Throws on any non-local host — this is the guard that keeps the
- * seeder away from production databases (Accelerate URLs resolve to
- * Cloudflare IPs, which are NOT wire-protocol reachable anyway).
- */
 export function resolveSeedUrl(): string {
     const url =
         process.env.SEED_DATABASE_URL ??
@@ -68,13 +33,9 @@ export function resolveSeedUrl(): string {
 const adapter = new PrismaPg({ connectionString: resolveSeedUrl() });
 const prisma = new PrismaClient({ adapter });
 
-// raw pg client for COPY (shares the same validated local connection)
 const SEED_URL = resolveSeedUrl();
 let pgClient: Client | null = null;
 
-// ---------------------------------------------------------------------------
-// deterministic data generation (mulberry32)
-// ---------------------------------------------------------------------------
 function mulberry32(seed: number) {
     return () => {
         seed |= 0;
@@ -149,7 +110,7 @@ interface GeneratedProduct {
     title: string;
     description: string;
     price: number;
-    category: string;
+    categoryId: string;
     image: string;
 }
 
@@ -157,10 +118,16 @@ function productId(i: number): string {
     return `bulk_${i.toString(36).padStart(8, "0")}`;
 }
 
-function generateProduct(i: number, sellerIds: string[]): GeneratedProduct {
+function generateProduct(
+    i: number,
+    sellerIds: string[],
+    categoryIds: Map<string, string>,
+): GeneratedProduct {
     const adjective = pick(ADJECTIVES);
     const noun = pick(NOUNS);
     const category = pick(CATEGORIES);
+    const categoryId = categoryIds.get(category);
+    if (!categoryId) throw new Error(`Missing category: ${category}`);
     return {
         id: productId(i),
         sellerId: pick(sellerIds),
@@ -168,16 +135,12 @@ function generateProduct(i: number, sellerIds: string[]): GeneratedProduct {
         description:
             `The ${adjective.toLowerCase()} ${noun.toLowerCase()} for ${category.toLowerCase()} creators. ` +
             `Includes source files, documentation and free updates. Item #${i}.`,
-        price: 299 + Math.floor(rand() * 49_700), // $2.99 - $499.98 in cents
-        category,
+        price: 299 + Math.floor(rand() * 49_700),
+        categoryId,
         image: pick(IMAGE_POOL),
     };
 }
 
-// ---------------------------------------------------------------------------
-// COPY import
-// ---------------------------------------------------------------------------
-/** Escape a value for PostgreSQL COPY text format. */
 function tsv(value: string): string {
     return value
         .replace(/\\/g, "\\\\")
@@ -188,10 +151,7 @@ function tsv(value: string): string {
 
 const SPREAD_DAYS = 180;
 
-/** Rows per COPY write. Small chunks + stream backpressure keep the
- *  database's memory/WAL load steady instead of one giant spike. */
 const COPY_CHUNK_ROWS = intEnv("SEED_CHUNK_COPY", 1_000);
-/** Optional pause between chunks (ms) to further flatten the write rate. */
 const CHUNK_DELAY_MS = intEnv("SEED_CHUNK_DELAY_MS", 0);
 
 function sleep(ms: number): Promise<void> {
@@ -212,10 +172,11 @@ async function copyInsertProducts(
     pgClient: Client,
     count: number,
     sellerIds: string[],
+    categoryIds: Map<string, string>,
 ): Promise<void> {
     const stream = pgClient.query(
         copyFrom(
-            `COPY "Product" ("id","sellerId","title","description","price","isPublished","category","images","createdAt","updatedAt")
+            `COPY "Product" ("id","sellerId","title","description","price","isPublished","slug","categoryId","images","createdAt","updatedAt")
              FROM STDIN WITH (FORMAT text)`,
         ),
     );
@@ -226,17 +187,13 @@ async function copyInsertProducts(
         const end = Math.min(start + COPY_CHUNK_ROWS, count);
         let chunk = "";
         for (let i = start; i < end; i++) {
-            const p = generateProduct(i, sellerIds);
-            // newest first: index 0 gets the most recent timestamp
+            const p = generateProduct(i, sellerIds, categoryIds);
             const ts = new Date(now - (i / count) * spanMs).toISOString();
-            // images is text[]: {"url"} literal in text format
             chunk +=
                 `${tsv(p.id)}\t${tsv(p.sellerId)}\t${tsv(p.title)}\t` +
-                `${tsv(p.description)}\t${p.price}\tt\t${tsv(p.category)}\t` +
+                `${tsv(p.description)}\t${p.price}\tt\t${tsv(p.id)}\t${tsv(p.categoryId)}\t` +
                 `{"${tsv(p.image)}"}\t${ts}\t${ts}\n`;
         }
-        // write() returning false = backpressure: wait for drain so we never
-        // buffer more than one chunk ahead of the server.
         if (!write(stream, chunk)) {
             await onceDrain(stream);
         }
@@ -251,7 +208,6 @@ async function copyInsertProducts(
     });
 }
 
-/** Node stream write() returning false means backpressure; wait for drain. */
 function write(stream: NodeJS.WritableStream, chunk: string): boolean {
     return stream.write(chunk);
 }
@@ -259,25 +215,26 @@ function onceDrain(stream: NodeJS.WritableStream): Promise<void> {
     return new Promise((resolve) => stream.once("drain", resolve));
 }
 
-// ---------------------------------------------------------------------------
-// createMany baseline
-// ---------------------------------------------------------------------------
-async function batchInsertProducts(count: number, sellerIds: string[]): Promise<void> {
-    // Smaller than the old 5k: keeps each statement's lock/WAL footprint low
+async function batchInsertProducts(
+    count: number,
+    sellerIds: string[],
+    categoryIds: Map<string, string>,
+): Promise<void> {
     const BATCH_ROWS = intEnv("SEED_CHUNK_BATCH", 2_000);
     for (let start = 0; start < count; start += BATCH_ROWS) {
         const end = Math.min(start + BATCH_ROWS, count);
         await prisma.product.createMany({
             data: Array.from({ length: end - start }, (_, k) => {
-                const p = generateProduct(start + k, sellerIds);
+                const p = generateProduct(start + k, sellerIds, categoryIds);
                 return {
                     id: p.id,
                     sellerId: p.sellerId,
                     title: p.title,
                     description: p.description,
                     price: p.price,
+                    slug: p.id,
                     isPublished: true,
-                    category: p.category,
+                    categoryId: p.categoryId,
                     images: [p.image],
                 };
             }),
@@ -290,9 +247,6 @@ async function batchInsertProducts(count: number, sellerIds: string[]): Promise<
     process.stdout.write("\n");
 }
 
-// ---------------------------------------------------------------------------
-// shared helpers
-// ---------------------------------------------------------------------------
 async function resetTables(): Promise<void> {
     await prisma.$executeRawUnsafe(
         `TRUNCATE "CartItem","FileAsset","PurchaseItem","Product" CASCADE`,
@@ -316,10 +270,18 @@ async function createSellers(total: number): Promise<string[]> {
     return sellers.map((s) => s.id);
 }
 
-/**
- * Spread created/updated timestamps deterministically over the last 180
- * days so that (updatedAt DESC, id DESC) has realistic variety.
- */
+async function ensureCategories(): Promise<Map<string, string>> {
+    await prisma.category.createMany({
+        data: DEFAULT_CATEGORIES,
+        skipDuplicates: true,
+    });
+    const categories = await prisma.category.findMany({
+        where: { name: { in: DEFAULT_CATEGORIES.map((category) => category.name) } },
+        select: { id: true, name: true },
+    });
+    return new Map(categories.map((category) => [category.name, category.id]));
+}
+
 async function spreadTimestamps(): Promise<void> {
     await prisma.$executeRawUnsafe(`
         UPDATE "Product" AS p
@@ -344,9 +306,6 @@ async function truncateAndSeedSellers(sellerCount: number): Promise<string[]> {
     return createSellers(sellerCount);
 }
 
-// ---------------------------------------------------------------------------
-// main
-// ---------------------------------------------------------------------------
 async function main() {
     const count = Number(process.env.SEED_COUNT ?? 200_000);
     const sellerCount = Number(process.env.SEED_SELLERS ?? 200);
@@ -364,9 +323,10 @@ async function main() {
 
     async function runCopy(): Promise<number> {
         const sellerIds = await truncateAndSeedSellers(sellerCount);
+        const categoryIds = await ensureCategories();
         console.log(`COPY-inserting ${count} products...`);
         const t0 = performance.now();
-        await copyInsertProducts(pgClient!, count, sellerIds);
+        await copyInsertProducts(pgClient!, count, sellerIds, categoryIds);
         const secs = (performance.now() - t0) / 1000;
         console.log(
             `COPY done in ${secs.toFixed(2)}s (${Math.round(count / secs).toLocaleString()} rows/s)`,
@@ -376,9 +336,10 @@ async function main() {
 
     async function runBatch(): Promise<number> {
         const sellerIds = await truncateAndSeedSellers(sellerCount);
+        const categoryIds = await ensureCategories();
         console.log(`createMany-inserting ${count} products...`);
         const t0 = performance.now();
-        await batchInsertProducts(count, sellerIds);
+        await batchInsertProducts(count, sellerIds, categoryIds);
         const secs = (performance.now() - t0) / 1000;
         console.log(
             `createMany done in ${secs.toFixed(2)}s (${Math.round(count / secs).toLocaleString()} rows/s)`,

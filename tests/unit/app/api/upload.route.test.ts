@@ -1,13 +1,15 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-    auth: vi.fn(),
+    getRegisteredUser: vi.fn(),
     uploadLimit: vi.fn(),
     getSignedUrl: vi.fn(),
     putCommands: [] as Record<string, unknown>[],
 }));
 
-vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
+vi.mock("@/lib/auth/session", () => ({
+    getRegisteredUser: mocks.getRegisteredUser,
+}));
 
 vi.mock("@/lib/ratelimit", () => ({
     uploadRatelimit: { limit: mocks.uploadLimit },
@@ -31,7 +33,7 @@ import { NextRequest } from "next/server";
 import { POST } from "@/app/api/upload/route";
 
 const userId = "user-1";
-const session = { user: { id: userId } };
+const session = { id: userId };
 
 function makeRequest(body: unknown) {
     return new NextRequest("http://localhost:3000/api/upload", {
@@ -49,7 +51,7 @@ describe("POST /api/upload", () => {
         process.env.R2_PUBLIC_BUCKET = "devcart-public";
         process.env.R2_PRIVATE_BUCKET = "devcart-private";
         mocks.putCommands.length = 0;
-        mocks.auth.mockResolvedValue(session);
+        mocks.getRegisteredUser.mockResolvedValue(session);
         mocks.uploadLimit.mockResolvedValue({ success: true });
         mocks.getSignedUrl.mockResolvedValue("https://signed.example.com/upload");
     });
@@ -62,7 +64,7 @@ describe("POST /api/upload", () => {
     });
 
     it("returns 401 for unauthenticated requests", async () => {
-        mocks.auth.mockResolvedValue(null);
+        mocks.getRegisteredUser.mockResolvedValue(null);
 
         const res = await POST(makeRequest({ filename: "a.zip" }));
 
@@ -96,7 +98,12 @@ describe("POST /api/upload", () => {
 
     it("rejects filenames longer than 255 characters", async () => {
         const res = await POST(
-            makeRequest({ filename: "x".repeat(256), fileType: "application/zip" }),
+            makeRequest({
+                filename: "x".repeat(256),
+                fileType: "application/zip",
+                fileSize: 1024,
+                isPrivate: true,
+            }),
         );
 
         expect(res.status).toBe(400);
@@ -108,7 +115,12 @@ describe("POST /api/upload", () => {
         "rejects invalid filename: %s",
         async (filename) => {
             const res = await POST(
-                makeRequest({ filename, fileType: "application/zip" }),
+                makeRequest({
+                    filename,
+                    fileType: "application/zip",
+                    fileSize: 1024,
+                    isPrivate: true,
+                }),
             );
 
             expect(res.status).toBe(400);
@@ -120,7 +132,14 @@ describe("POST /api/upload", () => {
     it.each([undefined, "not-a-mime", "image/", 42])(
         "rejects invalid fileType: %s",
         async (fileType) => {
-            const res = await POST(makeRequest({ filename: "a.zip", fileType }));
+            const res = await POST(
+                makeRequest({
+                    filename: "a.zip",
+                    fileType,
+                    fileSize: 1024,
+                    isPrivate: true,
+                }),
+            );
 
             expect(res.status).toBe(400);
             expect(await res.json()).toEqual({ error: "Invalid file type." });
@@ -133,6 +152,7 @@ describe("POST /api/upload", () => {
             makeRequest({
                 filename: "my cover image (v2).png",
                 fileType: "image/png",
+                fileSize: 1024,
                 isPrivate: false,
             }),
         );
@@ -143,6 +163,7 @@ describe("POST /api/upload", () => {
             Bucket: "devcart-public",
             Key: body.key,
             ContentType: "image/png",
+            ContentLength: 1024,
             Metadata: {
                 originalfilename: "my_cover_image__v2_.png",
                 uploadedby: userId,
@@ -161,6 +182,7 @@ describe("POST /api/upload", () => {
             makeRequest({
                 filename: "asset.zip",
                 fileType: "application/zip",
+                fileSize: 1024,
                 isPrivate: true,
             }),
         );
@@ -171,7 +193,12 @@ describe("POST /api/upload", () => {
 
     it("passes 60s expiry and metadata headers to the signer", async () => {
         const res = await POST(
-            makeRequest({ filename: "asset.zip", fileType: "application/zip" }),
+            makeRequest({
+                filename: "asset.zip",
+                fileType: "application/zip",
+                fileSize: 1024,
+                isPrivate: true,
+            }),
         );
         await res.json();
 
@@ -182,6 +209,70 @@ describe("POST /api/upload", () => {
             "x-amz-meta-originalfilename",
             "x-amz-meta-uploadedby",
         ]);
+    });
+
+    it("rejects non-image files from the public bucket", async () => {
+        const res = await POST(
+            makeRequest({
+                filename: "asset.zip",
+                fileType: "application/zip",
+                fileSize: 1024,
+                isPrivate: false,
+            }),
+        );
+
+        expect(res.status).toBe(400);
+        await expect(res.json()).resolves.toEqual({
+            error: "Cover images must be image files.",
+        });
+    });
+
+    it("rejects oversized cover images", async () => {
+        const res = await POST(
+            makeRequest({
+                filename: "cover.png",
+                fileType: "image/png",
+                fileSize: 6 * 1024 * 1024,
+                isPrivate: false,
+            }),
+        );
+
+        expect(res.status).toBe(400);
+        await expect(res.json()).resolves.toEqual({
+            error: "Cover images must be at most 5 MB.",
+        });
+    });
+
+    it("rejects executable product files", async () => {
+        const res = await POST(
+            makeRequest({
+                filename: "setup.exe",
+                fileType: "application/octet-stream",
+                fileSize: 1024,
+                isPrivate: true,
+            }),
+        );
+
+        expect(res.status).toBe(400);
+        await expect(res.json()).resolves.toEqual({
+            error: "This file type can't be uploaded.",
+        });
+    });
+
+    it("rejects product files above the size limit", async () => {
+        const res = await POST(
+            makeRequest({
+                filename: "bundle.zip",
+                fileType: "application/zip",
+                fileSize: 151 * 1024 * 1024,
+                isPrivate: true,
+            }),
+        );
+
+        expect(res.status).toBe(400);
+        await expect(res.json()).resolves.toEqual({
+            error: "File must be at most 150 MB.",
+        });
     });
 
     it("returns 500 with a generic message when the request body is not valid JSON", async () => {

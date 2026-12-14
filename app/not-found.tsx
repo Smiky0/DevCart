@@ -4,7 +4,6 @@ import { HouseIcon, MagnifyingGlassIcon } from "@phosphor-icons/react/dist/ssr";
 export default function NotFound() {
     return (
         <div className="flex flex-col items-center justify-center min-h-[70vh] py-16 animate-fade-in-up">
-            {/* 404 number */}
             <div className="relative mb-6 select-none">
                 <span className="text-[10rem] sm:text-[14rem] font-extrabold leading-none tracking-tighter text-primary/10">
                     404
@@ -14,7 +13,6 @@ export default function NotFound() {
                 </span>
             </div>
 
-            {/* Message */}
             <h1 className="text-2xl sm:text-3xl font-bold text-foreground tracking-tight text-center mb-3">
                 Page not found
             </h1>
@@ -23,7 +21,6 @@ export default function NotFound() {
                 Let&apos;s get you back on track.
             </p>
 
-            {/* Action buttons */}
             <div className="flex flex-col sm:flex-row items-center gap-3">
                 <Link
                     href="/"

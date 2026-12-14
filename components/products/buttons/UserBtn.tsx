@@ -2,22 +2,27 @@
 import {
     CaretDownIcon,
     LayoutIcon,
+    ShieldCheckIcon,
     ShoppingBagIcon,
     SignOutIcon,
     UserIcon,
 } from "@phosphor-icons/react";
+import { authClient } from "@/lib/auth-client";
 import { AnimatePresence, motion } from "framer-motion";
-import { Session } from "next-auth";
-import { signOut } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
-export default function UserLogin({ userSession }: { userSession: Session | null }) {
+export default function UserLogin({
+    userSession,
+    isAdmin = false,
+}: {
+    userSession: { user: { name?: string | null } } | null;
+    isAdmin?: boolean;
+}) {
     const [isOpen, setIsOpen] = useState<boolean>(false);
     const dropdownRef = useRef<HTMLDivElement>(null);
     const router = useRouter();
 
-    // dropdown will close if clicked outside
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
             if (
@@ -41,12 +46,18 @@ export default function UserLogin({ userSession }: { userSession: Session | null
         router.push("/orders");
         setIsOpen(false);
     };
-    const handleSignOut = async () => {
-        await signOut();
+    const handleAdmin = () => {
+        router.push("/admin");
         setIsOpen(false);
     };
+    const handleSignOut = async () => {
+        await authClient.signOut();
+        setIsOpen(false);
+        router.push("/");
+        router.refresh();
+    };
     const handleSignIn = () => {
-        router.push("/api/auth/signin");
+        router.push("/signin");
     };
 
     return (
@@ -76,7 +87,6 @@ export default function UserLogin({ userSession }: { userSession: Session | null
                             </motion.span>
                         </motion.button>
 
-                        {/* Dropdown Menu */}
                         <AnimatePresence>
                             {isOpen && (
                                 <motion.div
@@ -104,6 +114,15 @@ export default function UserLogin({ userSession }: { userSession: Session | null
                                                 label: "Orders",
                                                 onClick: handleOrders,
                                             },
+                                            ...(isAdmin
+                                                ? [
+                                                      {
+                                                          icon: ShieldCheckIcon,
+                                                          label: "Admin",
+                                                          onClick: handleAdmin,
+                                                      },
+                                                  ]
+                                                : []),
                                         ].map((item, i) => (
                                             <motion.button
                                                 key={item.label}

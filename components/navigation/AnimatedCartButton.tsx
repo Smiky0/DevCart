@@ -9,7 +9,6 @@ export default function AnimatedCartButton() {
     const router = useRouter();
 
     const handleClick = async () => {
-        // Spring forward — low damping gives a natural overshoot & bounce back
         await controls.start({
             x: [0, 6],
             transition: {

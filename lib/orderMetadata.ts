@@ -1,15 +1,3 @@
-/**
- * Helpers to persist an immutable snapshot of the purchased items inside
- * Stripe Checkout session metadata.
- *
- * Why a snapshot: fulfillment must be based on what the buyer actually paid
- * for at checkout time — not whatever happens to be in their cart when the
- * payment completes (cart items can change while the payment is in flight).
- *
- * Stripe limits each metadata value to 500 characters, so the serialized
- * snapshot is split into numbered chunks (`items_0`, `items_1`, ...).
- */
-
 export interface OrderSnapshotItem {
     productId: string;
     sellerId: string;

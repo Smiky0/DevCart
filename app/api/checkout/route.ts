@@ -1,63 +1,76 @@
-import { auth } from "@/lib/auth";
-import prisma from "@/lib/prisma";
+import { getSessionUser } from "@/lib/auth/session";
+import { getCartSnapshot } from "@/lib/cart/queries";
+import { resolveClientIp } from "@/lib/clientIp";
+import { CHECKOUT_CURRENCY } from "@/lib/currency";
 import { encodeOrderItems } from "@/lib/orderMetadata";
+import { checkRateLimit } from "@/lib/rateLimitCheck";
+import { checkoutRatelimit } from "@/lib/ratelimit";
 import { stripe } from "@/lib/stripe";
-import { NextResponse } from "next/server";
+import { getImageUrl } from "@/lib/utils";
+import { NextRequest, NextResponse } from "next/server";
 
-export async function POST() {
+export async function POST(request: NextRequest) {
     try {
-        const session = await auth();
-        if (!session?.user?.id) {
+        const user = await getSessionUser();
+        if (!user) {
             return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
         }
 
-        const userId = session.user.id;
-
-        // Fetch the user's cart with items
-        const userCart = await prisma.cart.findUnique({
-            where: { userId },
-            include: {
-                items: {
-                    include: { product: true },
-                },
-            },
-        });
-
-        if (!userCart || userCart.items.length === 0) {
-            return NextResponse.json({ error: "Cart is empty" }, { status: 400 });
+        const userId = user.id;
+        const clientIp = resolveClientIp(request.headers.get("x-forwarded-for"));
+        const [userLimit, ipLimit] = await Promise.all([
+            checkRateLimit(checkoutRatelimit, userId, "checkout"),
+            checkRateLimit(checkoutRatelimit, `ip:${clientIp}`, "checkout"),
+        ]);
+        if (!userLimit.allowed || !ipLimit.allowed) {
+            return NextResponse.json(
+                { error: "Too many checkout attempts, try again shortly." },
+                { status: 429 },
+            );
         }
 
-        // Build Stripe line items from cart
-        const lineItems = userCart.items.map((item) => ({
-            price_data: {
-                currency: "usd",
-                product_data: {
-                    name: item.product.title,
-                    ...(item.product.images[0] && {
-                        images: [item.product.images[0]],
-                    }),
+        const { cartId, lines } = await getCartSnapshot(userId);
+        const purchasableLines = lines.filter((line) => !line.issue);
+
+        if (!cartId || purchasableLines.length === 0) {
+            return NextResponse.json(
+                { error: "No purchasable items in cart" },
+                { status: 400 },
+            );
+        }
+
+        const lineItems = purchasableLines.map((line) => {
+            const imageUrl = line.imageKey ? getImageUrl(line.imageKey) : null;
+
+            return {
+                price_data: {
+                    currency: CHECKOUT_CURRENCY,
+                    product_data: {
+                        name: line.title,
+                        ...(imageUrl?.startsWith("https://") && {
+                            images: [imageUrl],
+                        }),
+                    },
+                    unit_amount: line.price,
                 },
-                unit_amount: item.product.price, // prices are stored in cents
-            },
-            quantity: 1,
+                quantity: 1,
+            };
+        });
+
+        const snapshot = purchasableLines.map((line) => ({
+            productId: line.productId,
+            sellerId: line.sellerId,
+            amountCents: line.price,
         }));
 
-        // Immutable snapshot of what the buyer is paying for. The webhook
-        // fulfills from this instead of the (mutable) cart contents.
-        const snapshot = userCart.items.map((item) => ({
-            productId: item.productId,
-            sellerId: item.product.sellerId,
-            amountCents: item.product.price,
-        }));
-
-        // Create Stripe Checkout Session
         const stripeSession = await stripe.checkout.sessions.create({
             mode: "payment",
             payment_method_types: ["card"],
+            client_reference_id: userId,
             line_items: lineItems,
             metadata: {
                 userId,
-                cartId: userCart.id,
+                cartId,
                 ...encodeOrderItems(snapshot),
             },
             success_url: `${process.env.NEXT_PUBLIC_APP_URL}/checkout/results?session_id={CHECKOUT_SESSION_ID}`,

@@ -1,50 +1,51 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-    auth: vi.fn(),
+    getRegisteredUser: vi.fn(),
     productFindUnique: vi.fn(),
     productCreate: vi.fn(),
-    productDelete: vi.fn(),
-    purchaseItemDeleteMany: vi.fn(),
-    fileAssetDeleteMany: vi.fn(),
+    productUpdate: vi.fn(),
+    categoryFindUnique: vi.fn(),
+    verifyProductFile: vi.fn(),
     cartItemDeleteMany: vi.fn(),
     transaction: vi.fn(),
-    r2Send: vi.fn(),
     revalidatePath: vi.fn(),
-    deleteCommands: [] as Record<string, unknown>[],
 }));
 
-vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
+vi.mock("@/lib/auth/session", () => ({
+    getRegisteredUser: mocks.getRegisteredUser,
+}));
 
 vi.mock("@/lib/prisma", () => ({
     default: {
         product: {
             findUnique: mocks.productFindUnique,
             create: mocks.productCreate,
-            delete: mocks.productDelete,
+            update: mocks.productUpdate,
         },
-        purchaseItem: { deleteMany: mocks.purchaseItemDeleteMany },
-        fileAsset: { deleteMany: mocks.fileAssetDeleteMany },
+        category: { findUnique: mocks.categoryFindUnique },
         cartItem: { deleteMany: mocks.cartItemDeleteMany },
         $transaction: mocks.transaction,
     },
 }));
 
-vi.mock("@/lib/cloudflareR2", () => ({ r2: { send: mocks.r2Send } }));
-
-vi.mock("@aws-sdk/client-s3", () => ({
-    DeleteObjectCommand: class {
-        constructor(input: Record<string, unknown>) {
-            mocks.deleteCommands.push(input);
-        }
-    },
+vi.mock("@/lib/product/uploads", () => ({
+    isValidImageKey: (key: string, ownerId: string) =>
+        key.startsWith(`uploads/${ownerId}/`),
+    verifyProductFile: mocks.verifyProductFile,
 }));
 
 vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
 
-import { addProduct, deleteProduct } from "@/server/actions/product";
+import {
+    addProduct,
+    archiveProduct,
+    restoreProduct,
+    setProductPublished,
+} from "@/server/actions/product";
 
 const userId = "seller-1";
+const productId = "product-1";
 
 function makeFormData(overrides: Record<string, string | null> = {}) {
     const fd = new FormData();
@@ -53,10 +54,10 @@ function makeFormData(overrides: Record<string, string | null> = {}) {
         description: "A nice kit",
         price: "19.99",
         category: "UI Kits",
-        images: JSON.stringify(["uploads/s1/img1.png"]),
-        fileName: null,
-        fileSize: null,
-        storageKey: null,
+        images: JSON.stringify([`uploads/${userId}/img-1`]),
+        fileName: "bundle.zip",
+        fileSize: "1048576",
+        storageKey: `uploads/${userId}/file-1`,
         ...overrides,
     };
     for (const [key, value] of Object.entries(base)) {
@@ -65,13 +66,26 @@ function makeFormData(overrides: Record<string, string | null> = {}) {
     return fd;
 }
 
+function ownedProduct(overrides: Record<string, unknown> = {}) {
+    return {
+        id: productId,
+        sellerId: userId,
+        archivedAt: null,
+        fileAsset: { id: "asset-1" },
+        ...overrides,
+    };
+}
+
 describe("addProduct", () => {
     beforeEach(() => {
-        mocks.productCreate.mockResolvedValue({ id: "product-1" });
+        mocks.getRegisteredUser.mockResolvedValue({ id: userId });
+        mocks.productCreate.mockResolvedValue({ id: productId });
+        mocks.categoryFindUnique.mockResolvedValue({ id: "category-1" });
+        mocks.verifyProductFile.mockResolvedValue(true);
     });
 
     it("rejects unauthenticated users", async () => {
-        mocks.auth.mockResolvedValue(null);
+        mocks.getRegisteredUser.mockResolvedValue(null);
 
         const result = await addProduct(makeFormData());
 
@@ -79,55 +93,92 @@ describe("addProduct", () => {
         expect(mocks.productCreate).not.toHaveBeenCalled();
     });
 
-    it("rejects malformed images JSON", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it("requires the core fields", async () => {
+        const result = await addProduct(makeFormData({ title: "  " }));
 
-        const result = await addProduct(makeFormData({ images: "{not-json" }));
-
-        expect(result.success).toBe(false);
-        expect(result.message).toBe("Invalid image data.");
+        expect(result.message).toBe("All fields are required.");
         expect(mocks.productCreate).not.toHaveBeenCalled();
     });
 
-    it("requires all fields including at least one image", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it.each([
+        ["abc", "Price must be a positive number."],
+        ["0", "Price must be a positive number."],
+        ["-5", "Price must be a positive number."],
+        ["1000000", "Price is too high."],
+    ])("rejects price %s", async (price, message) => {
+        const result = await addProduct(makeFormData({ price }));
 
-        const result = await addProduct(makeFormData({ title: "" }));
+        expect(result.message).toBe(message);
+    });
 
-        expect(result.message).toBe(
-            "All fields are required (including at least one image).",
+    it("rejects malformed image JSON", async () => {
+        const result = await addProduct(makeFormData({ images: "{not-json" }));
+
+        expect(result.message).toBe("Invalid image data.");
+    });
+
+    it("rejects images that belong to another user", async () => {
+        const result = await addProduct(
+            makeFormData({ images: JSON.stringify(["uploads/other/img-1"]) }),
         );
+
+        expect(result.message).toBe("Invalid image data.");
     });
 
-    it("rejects an empty images array", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it("rejects more than five images", async () => {
+        const images = Array.from({ length: 6 }, (_, i) => `uploads/${userId}/img-${i}`);
 
-        const result = await addProduct(makeFormData({ images: JSON.stringify([]) }));
+        const result = await addProduct(makeFormData({ images: JSON.stringify(images) }));
 
-        expect(result.message).toBe(
-            "All fields are required (including at least one image).",
+        expect(result.message).toBe("Invalid image data.");
+    });
+
+    it("requires a product file", async () => {
+        const result = await addProduct(
+            makeFormData({ fileName: null, fileSize: null, storageKey: null }),
         );
+
+        expect(result.message).toBe("A product file is required.");
     });
 
-    it("rejects a non-numeric price", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it.each(["0", "-1", "1.5", String(150 * 1024 * 1024 + 1)])(
+        "rejects invalid file size %s",
+        async (fileSize) => {
+            const result = await addProduct(makeFormData({ fileSize }));
 
-        const result = await addProduct(makeFormData({ price: "abc" }));
+            expect(result.message).toBe("Invalid product file.");
+        },
+    );
 
-        expect(result.message).toBe("Price must be a positive number.");
+    it("rejects a storage key that belongs to another user", async () => {
+        mocks.verifyProductFile.mockResolvedValue(false);
+
+        const result = await addProduct(
+            makeFormData({ storageKey: "uploads/other/file-1" }),
+        );
+
+        expect(result.message).toBe("Invalid product file.");
     });
 
-    it("rejects a negative price", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it("rejects categories that are not configured", async () => {
+        mocks.categoryFindUnique.mockResolvedValue(null);
 
-        const result = await addProduct(makeFormData({ price: "-5" }));
+        const result = await addProduct(makeFormData({ category: "Unknown" }));
 
-        expect(result.message).toBe("Price must be a positive number.");
+        expect(result.message).toBe("Invalid category.");
+        expect(mocks.productCreate).not.toHaveBeenCalled();
     });
 
-    it("creates the product without a file asset and returns its id", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it("rejects files that were not uploaded to the private bucket", async () => {
+        mocks.verifyProductFile.mockResolvedValue(false);
 
+        const result = await addProduct(makeFormData());
+
+        expect(result.message).toBe("Invalid product file.");
+        expect(mocks.productCreate).not.toHaveBeenCalled();
+    });
+
+    it("creates a published product with its file asset", async () => {
         const result = await addProduct(makeFormData());
 
         expect(mocks.productCreate).toHaveBeenCalledWith({
@@ -135,108 +186,63 @@ describe("addProduct", () => {
                 sellerId: userId,
                 title: "UI Kit",
                 description: "A nice kit",
-                price: 1999, // "19.99" dollars -> integer cents
-                category: "UI Kits",
-                images: ["uploads/s1/img1.png"],
+                price: 1999,
+                slug: expect.stringMatching(/^ui-kit-[0-9a-f]{8}$/),
+                categoryId: "category-1",
+                images: [`uploads/${userId}/img-1`],
                 isPublished: true,
+                fileAsset: {
+                    create: {
+                        fileName: "bundle.zip",
+                        fileSize: 1048576,
+                        storageKey: `uploads/${userId}/file-1`,
+                    },
+                },
             },
         });
         expect(result).toEqual({
             success: true,
             message: "Product created successfully!",
-            productId: "product-1",
+            productId,
         });
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/studio");
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/");
     });
 
-    it.each([
-        ["19.99", 1999],
-        ["0.05", 5],
-        ["10", 1000],
-    ])("converts price %s dollars to %i cents", async (dollars, cents) => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-
-        await addProduct(makeFormData({ price: dollars }));
-
-        expect(mocks.productCreate).toHaveBeenCalledWith(
-            expect.objectContaining({ data: expect.objectContaining({ price: cents }) }),
-        );
-    });
-
-    it("creates the nested file asset when upload details are provided", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-
-        await addProduct(
-            makeFormData({
-                fileName: "bundle.zip",
-                fileSize: "1048576",
-                storageKey: "uploads/s1/uuid",
-            }),
-        );
-
-        const data = mocks.productCreate.mock.calls[0][0].data;
-        expect(data.fileAsset).toEqual({
-            create: {
-                fileName: "bundle.zip",
-                fileSize: 1048576,
-                storageKey: "uploads/s1/uuid",
-            },
-        });
-    });
-
     it("returns failure when prisma rejects", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
         mocks.productCreate.mockRejectedValue(new Error("db down"));
 
         const result = await addProduct(makeFormData());
 
         expect(result.success).toBe(false);
         expect(result.message).toContain("Failed to create product");
+        expect(consoleError).toHaveBeenCalled();
     });
 });
 
-describe("deleteProduct", () => {
-    const productId = "product-1";
-
-    function ownedProduct() {
-        return {
-            id: productId,
-            sellerId: userId,
-            images: ["img-a.png", "img-b.png"],
-            fileAsset: { storageKey: "private-key.bin" },
-        };
-    }
-
+describe("archiveProduct", () => {
     beforeEach(() => {
-        process.env.R2_PUBLIC_BUCKET = "devcart-public";
-        process.env.R2_PRIVATE_BUCKET = "devcart-private";
-        mocks.r2Send.mockResolvedValue({});
+        mocks.getRegisteredUser.mockResolvedValue({ id: userId });
         mocks.productFindUnique.mockResolvedValue(ownedProduct());
         mocks.transaction.mockResolvedValue([]);
-        mocks.purchaseItemDeleteMany.mockReturnValue("tx:purchase-items");
-        mocks.cartItemDeleteMany.mockReturnValue("tx:cart-items");
-        mocks.fileAssetDeleteMany.mockReturnValue("tx:file-assets");
-        mocks.productDelete.mockReturnValue("tx:product");
+        mocks.productUpdate.mockReturnValue("tx:product");
+        mocks.cartItemDeleteMany.mockReturnValue("tx:cart");
     });
 
     it("rejects unauthenticated users", async () => {
-        mocks.auth.mockResolvedValue(null);
+        mocks.getRegisteredUser.mockResolvedValue(null);
 
-        const result = await deleteProduct(productId);
+        const result = await archiveProduct(productId);
 
-        expect(result).toEqual({
-            success: false,
-            message: "Not authenticated.",
-        });
-        expect(mocks.r2Send).not.toHaveBeenCalled();
+        expect(result).toEqual({ success: false, message: "Not authenticated." });
+        expect(mocks.transaction).not.toHaveBeenCalled();
     });
 
     it("reports a missing product", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
         mocks.productFindUnique.mockResolvedValue(null);
 
-        const result = await deleteProduct(productId);
+        const result = await archiveProduct(productId);
 
         expect(result).toEqual({
             success: false,
@@ -244,107 +250,138 @@ describe("deleteProduct", () => {
         });
     });
 
-    it("refuses to delete a product the user doesn't own", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: "someone-else" } });
+    it("refuses to archive someone else's product", async () => {
+        mocks.productFindUnique.mockResolvedValue(ownedProduct({ sellerId: "other" }));
 
-        const result = await deleteProduct(productId);
+        const result = await archiveProduct(productId);
 
         expect(result).toEqual({
             success: false,
             message: "You don't own the product.",
         });
-        expect(mocks.r2Send).not.toHaveBeenCalled();
         expect(mocks.transaction).not.toHaveBeenCalled();
     });
 
-    it("removes all DB rows first, then deletes R2 objects", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+    it("refuses to archive twice", async () => {
+        mocks.productFindUnique.mockResolvedValue(
+            ownedProduct({ archivedAt: new Date() }),
+        );
 
-        const result = await deleteProduct(productId);
+        const result = await archiveProduct(productId);
 
-        // the DB transaction must commit before any file is destroyed
-        const txOrder = mocks.transaction.mock.invocationCallOrder[0];
-        const r2Order = mocks.r2Send.mock.invocationCallOrder[0];
-        expect(txOrder).toBeLessThan(r2Order);
-
-        expect(mocks.deleteCommands).toEqual([
-            { Bucket: "devcart-public", Key: "img-a.png" },
-            { Bucket: "devcart-public", Key: "img-b.png" },
-            { Bucket: "devcart-private", Key: "private-key.bin" },
-        ]);
-
-        const txArgs = mocks.transaction.mock.calls[0][0];
-        expect(txArgs).toEqual([
-            "tx:purchase-items",
-            "tx:cart-items",
-            "tx:file-assets",
-            "tx:product",
-        ]);
-
-        expect(mocks.purchaseItemDeleteMany).toHaveBeenCalledWith({
-            where: { productId },
-        });
-        expect(mocks.cartItemDeleteMany).toHaveBeenCalledWith({
-            where: { productId },
-        });
-        expect(mocks.fileAssetDeleteMany).toHaveBeenCalledWith({
-            where: { productId },
-        });
-        expect(mocks.productDelete).toHaveBeenCalledWith({
-            where: { id: productId },
-        });
-        expect(mocks.revalidatePath).toHaveBeenCalledWith("/studio");
-        expect(result.success).toBe(true);
-        expect(result.message).toContain(productId);
+        expect(result.message).toBe("Product is already archived.");
+        expect(mocks.transaction).not.toHaveBeenCalled();
     });
 
-    it("never touches R2 when the DB transaction fails", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-        mocks.transaction.mockRejectedValue(new Error("fk constraint"));
+    it("unpublishes, stamps archivedAt, and clears cart lines", async () => {
+        const result = await archiveProduct(productId);
 
-        const result = await deleteProduct(productId);
+        expect(mocks.productUpdate).toHaveBeenCalledWith({
+            where: { id: productId },
+            data: { archivedAt: expect.any(Date), isPublished: false },
+        });
+        expect(mocks.cartItemDeleteMany).toHaveBeenCalledWith({ where: { productId } });
+        expect(mocks.transaction).toHaveBeenCalledWith(["tx:product", "tx:cart"]);
+        expect(mocks.revalidatePath).toHaveBeenCalledWith(`/product/${productId}`);
+        expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart");
+        expect(result.success).toBe(true);
+        expect(result.message).toContain("Existing buyers keep their downloads.");
+    });
+
+    it("returns failure when the transaction fails", async () => {
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.transaction.mockRejectedValue(new Error("db down"));
+
+        const result = await archiveProduct(productId);
 
         expect(result.success).toBe(false);
-        // generic message — must not leak internals to the client
-        expect(result.message).toBe("Unable to delete product. Please try again.");
-        expect(result.message).not.toContain("fk constraint");
-        expect(mocks.r2Send).not.toHaveBeenCalled();
-    });
-
-    it("skips R2 cleanup when the bucket env vars are missing", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-        delete process.env.R2_PUBLIC_BUCKET;
-        delete process.env.R2_PRIVATE_BUCKET;
-        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-
-        const result = await deleteProduct(productId);
-
-        expect(result.success).toBe(true);
-        expect(mocks.transaction).toHaveBeenCalled();
-        expect(mocks.r2Send).not.toHaveBeenCalled();
-        expect(consoleError).not.toHaveBeenCalled();
-    });
-
-    it("still succeeds when R2 cleanup fails after a committed transaction", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-        mocks.r2Send.mockRejectedValue(new Error("r2 unreachable"));
-
-        const result = await deleteProduct(productId);
-
-        expect(result.success).toBe(true);
-        expect(mocks.transaction).toHaveBeenCalled();
-        // failures are logged, not thrown
+        expect(result.message).toBe("Unable to archive product. Please try again.");
         expect(consoleError).toHaveBeenCalled();
     });
+});
 
-    it("returns failure when the DB transaction fails", async () => {
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
-        mocks.transaction.mockRejectedValue(new Error("fk constraint"));
+describe("restoreProduct", () => {
+    beforeEach(() => {
+        mocks.getRegisteredUser.mockResolvedValue({ id: userId });
+        mocks.productUpdate.mockResolvedValue({ id: productId });
+    });
 
-        const result = await deleteProduct(productId);
+    it("refuses to restore a product that is not archived", async () => {
+        mocks.productFindUnique.mockResolvedValue(ownedProduct());
 
-        expect(result.success).toBe(false);
-        expect(result.message).toBe("Unable to delete product. Please try again.");
+        const result = await restoreProduct(productId);
+
+        expect(result.message).toBe("Product is not archived.");
+        expect(mocks.productUpdate).not.toHaveBeenCalled();
+    });
+
+    it("clears archivedAt and stays unpublished", async () => {
+        mocks.productFindUnique.mockResolvedValue(
+            ownedProduct({ archivedAt: new Date() }),
+        );
+
+        const result = await restoreProduct(productId);
+
+        expect(mocks.productUpdate).toHaveBeenCalledWith({
+            where: { id: productId },
+            data: { archivedAt: null },
+        });
+        expect(result).toEqual({
+            success: true,
+            message: "Product restored as a draft.",
+        });
+    });
+});
+
+describe("setProductPublished", () => {
+    beforeEach(() => {
+        mocks.getRegisteredUser.mockResolvedValue({ id: userId });
+        mocks.productUpdate.mockResolvedValue({ id: productId });
+    });
+
+    it("rejects archived products", async () => {
+        mocks.productFindUnique.mockResolvedValue(
+            ownedProduct({ archivedAt: new Date() }),
+        );
+
+        const result = await setProductPublished(productId, true);
+
+        expect(result.message).toBe(
+            "Restore the product before changing its visibility.",
+        );
+        expect(mocks.productUpdate).not.toHaveBeenCalled();
+    });
+
+    it("refuses to publish without a file", async () => {
+        mocks.productFindUnique.mockResolvedValue(ownedProduct({ fileAsset: null }));
+
+        const result = await setProductPublished(productId, true);
+
+        expect(result.message).toBe("Upload a product file before publishing.");
+        expect(mocks.productUpdate).not.toHaveBeenCalled();
+    });
+
+    it("publishes a product that has a file", async () => {
+        mocks.productFindUnique.mockResolvedValue(ownedProduct());
+
+        const result = await setProductPublished(productId, true);
+
+        expect(mocks.productUpdate).toHaveBeenCalledWith({
+            where: { id: productId },
+            data: { isPublished: true },
+        });
+        expect(result.message).toBe("Product published.");
+    });
+
+    it("unpublishes without requiring a file", async () => {
+        mocks.productFindUnique.mockResolvedValue(ownedProduct({ fileAsset: null }));
+
+        const result = await setProductPublished(productId, false);
+
+        expect(mocks.productUpdate).toHaveBeenCalledWith({
+            where: { id: productId },
+            data: { isPublished: false },
+        });
+        expect(result.message).toBe("Product unpublished.");
     });
 });

@@ -1,10 +1,21 @@
-import { auth } from "@/lib/auth";
+import { getSessionUser } from "@/lib/auth/session";
 import { r2 } from "@/lib/cloudflareR2";
 import prisma from "@/lib/prisma";
+import { ACCESS_GRANTING_PURCHASE_STATUSES } from "@/lib/purchases/access";
+import { checkRateLimit } from "@/lib/rateLimitCheck";
 import { downloadRatelimit } from "@/lib/ratelimit";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { NextRequest, NextResponse } from "next/server";
 import path from "path";
+
+function contentDisposition(fileName: string): string {
+    const fallback = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\\r\n]/g, "_");
+    const encoded = encodeURIComponent(fileName).replace(
+        /['()*]/g,
+        (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
 
 export async function GET(
     _req: NextRequest,
@@ -14,14 +25,13 @@ export async function GET(
         params: Promise<{ assetId: string }>;
     },
 ) {
-    const session = await auth();
-    const userId = session?.user?.id;
+    const user = await getSessionUser();
+    const userId = user?.id;
     if (!userId) {
         return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
-    // check for download rate limit
-    const { success } = await downloadRatelimit.limit(userId);
-    if (!success) {
+    const { allowed } = await checkRateLimit(downloadRatelimit, userId, "download");
+    if (!allowed) {
         return NextResponse.json(
             {
                 error: "Too many download requests, try again after few minutes.",
@@ -33,7 +43,6 @@ export async function GET(
     const { assetId } = await params;
 
     try {
-        // Look up the file asset; ownership is verified below
         const fileAsset = await prisma.fileAsset.findUnique({
             where: { id: assetId },
             select: {
@@ -48,23 +57,25 @@ export async function GET(
             return NextResponse.json({ error: "Asset not found" }, { status: 404 });
         }
 
-        // Check if user bought this product OR is the seller
         const isSeller = fileAsset.product.sellerId === userId;
-        const hasPurchased = await prisma.purchaseItem.findFirst({
+        const purchaseItem = await prisma.purchaseItem.findFirst({
             where: {
                 productId: fileAsset.productId,
-                purchase: { buyerId: userId },
+                purchase: {
+                    buyerId: userId,
+                    status: { in: ACCESS_GRANTING_PURCHASE_STATUSES },
+                },
             },
+            select: { id: true },
         });
 
-        if (!isSeller && !hasPurchased) {
+        if (!isSeller && !purchaseItem) {
             return NextResponse.json(
                 { error: "You haven't purchased this product" },
                 { status: 403 },
             );
         }
 
-        // Fetch the file from R2 private bucket
         const command = new GetObjectCommand({
             Bucket: process.env.R2_PRIVATE_BUCKET,
             Key: fileAsset.storageKey,
@@ -79,7 +90,6 @@ export async function GET(
             );
         }
 
-        // Determine content type from extension
         const ext = path.extname(fileAsset.fileName).toLowerCase();
         const mimeTypes: Record<string, string> = {
             ".zip": "application/zip",
@@ -97,15 +107,19 @@ export async function GET(
             ".sketch": "application/octet-stream",
         };
         const contentType =
-            r2Response.ContentType || mimeTypes[ext] || "application/octet-stream";
+            r2Response.ContentType?.startsWith("text/html") ||
+            r2Response.ContentType?.startsWith("application/xhtml")
+                ? "application/octet-stream"
+                : r2Response.ContentType || mimeTypes[ext] || "application/octet-stream";
 
-        // Convert the R2 readable stream to a web ReadableStream
         const stream = r2Response.Body.transformToWebStream() as ReadableStream;
 
         return new NextResponse(stream, {
             headers: {
                 "Content-Type": contentType,
-                "Content-Disposition": `attachment; filename="${fileAsset.fileName}"`,
+                "Content-Disposition": contentDisposition(fileAsset.fileName),
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
                 ...(r2Response.ContentLength && {
                     "Content-Length": r2Response.ContentLength.toString(),
                 }),

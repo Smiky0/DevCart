@@ -15,19 +15,23 @@ function RemoveFromCart({ userId, cartItemId }: { userId?: string; cartItemId: s
         e.stopPropagation();
 
         setLoading(true);
-        // if userId is not passed; ask to login
         if (!userId) {
             setLoading(false);
-            router.push("/api/auth/signin");
+            router.push("/signin");
             return;
         }
 
-        const result = await removeFromCart(cartItemId);
-        setLoading(false);
-        if (result.success) {
-            toast.success(result.message);
-        } else {
-            toast.error(result.message);
+        try {
+            const result = await removeFromCart(cartItemId);
+            if (result.success) {
+                toast.success(result.message);
+            } else {
+                toast.error(result.message);
+            }
+        } catch {
+            toast.error("Unable to remove item from your cart.");
+        } finally {
+            setLoading(false);
         }
     };
 

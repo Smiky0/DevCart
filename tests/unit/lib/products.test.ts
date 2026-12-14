@@ -18,25 +18,24 @@ process.env.CURSOR_SECRET = "test-cursor-secret";
 function makeRow(i: number) {
     return {
         id: `prod_${i}`,
+        slug: `product-${i}`,
         title: `Product ${i}`,
         category: "Templates",
+        categorySlug: "templates",
         price: 1000 + i,
         images: ["img.png"],
         updatedAt: new Date(Date.UTC(2026, 0, 1) - i * 1000),
     };
 }
 
-/** $queryRaw receives one composed Prisma.Sql per call. */
 function sqlObjectOf(callIndex: number): Prisma.Sql {
     return mocks.queryRaw.mock.calls[callIndex][0] as Prisma.Sql;
 }
 
-/** The parameterized SQL text of the nth query ($1, $2, ...). */
 function sqlOf(callIndex: number): string {
     return sqlObjectOf(callIndex).sql;
 }
 
-/** Bound parameter values of the nth query, in order. */
 function paramsOf(callIndex: number): unknown[] {
     return [...sqlObjectOf(callIndex).values];
 }
@@ -55,10 +54,8 @@ describe("listProducts", () => {
 
         expect(page.items).toHaveLength(DEFAULT_PAGE_SIZE);
         expect(page.nextCursor).toBeNull();
-        // LIMIT is take+1 so exhaustion is detectable in one query
         expect(paramsOf(0).at(-1)).toBe(DEFAULT_PAGE_SIZE + 1);
-        expect(sqlOf(0)).toContain('ORDER BY "updatedAt" DESC, "id" DESC');
-        // no row-value seek predicate without a cursor
+        expect(sqlOf(0)).toContain('ORDER BY p."updatedAt" DESC, p."id" DESC');
         expect(sqlOf(0)).not.toContain("< (");
     });
 
@@ -68,7 +65,6 @@ describe("listProducts", () => {
 
         const page = await listProducts({});
 
-        // extra row must be sliced off
         expect(page.items).toHaveLength(DEFAULT_PAGE_SIZE);
         expect(page.nextCursor).not.toBeNull();
         const last = rows[DEFAULT_PAGE_SIZE - 1];
@@ -98,7 +94,6 @@ describe("listProducts", () => {
 
         expect(sqlOf(0)).toContain("< (");
         const params = paramsOf(0);
-        // the service re-creates the Date from the signed payload
         expect(params.find((p) => p instanceof Date)?.toISOString()).toBe(
             anchor.updatedAt.toISOString(),
         );
@@ -126,8 +121,7 @@ describe("listProducts", () => {
         });
 
         const sql = sqlOf(0);
-        expect(sql).toContain('"category" =');
-        // wildcards must be escaped, then wrapped in ILIKE bounds
+        expect(sql).toContain('c."slug" =');
         expect(sql).toContain("ILIKE");
         const likeParam = paramsOf(0).find(
             (p) => typeof p === "string" && p.includes("%"),
@@ -144,7 +138,6 @@ describe("listProducts", () => {
         const likeParam = paramsOf(0).find(
             (p) => typeof p === "string" && p.startsWith("%"),
         ) as string;
-        // %term% wrapper adds 2 chars around the 100-char cap
         expect(likeParam.length).toBe(102);
     });
 

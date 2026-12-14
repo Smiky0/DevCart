@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-    auth: vi.fn(),
+    getSessionUser: vi.fn(),
     downloadLimit: vi.fn(),
     fileAssetFindUnique: vi.fn(),
     purchaseItemFindFirst: vi.fn(),
@@ -9,7 +9,9 @@ const mocks = vi.hoisted(() => ({
     getCommands: [] as Record<string, unknown>[],
 }));
 
-vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
+vi.mock("@/lib/auth/session", () => ({
+    getSessionUser: mocks.getSessionUser,
+}));
 
 vi.mock("@/lib/ratelimit", () => ({
     downloadRatelimit: { limit: mocks.downloadLimit },
@@ -69,7 +71,7 @@ describe("GET /api/download/[assetId]", () => {
 
     beforeEach(() => {
         process.env.R2_PRIVATE_BUCKET = "devcart-private";
-        mocks.auth.mockResolvedValue({ user: { id: userId } });
+        mocks.getSessionUser.mockResolvedValue({ id: userId });
         mocks.downloadLimit.mockResolvedValue({ success: true });
         mocks.fileAssetFindUnique.mockResolvedValue(makeFileAsset());
         mocks.purchaseItemFindFirst.mockResolvedValue(null);
@@ -86,7 +88,7 @@ describe("GET /api/download/[assetId]", () => {
     });
 
     it("returns 401 for unauthenticated requests", async () => {
-        mocks.auth.mockResolvedValue(null);
+        mocks.getSessionUser.mockResolvedValue(null);
 
         const res = await callGet();
 
@@ -138,7 +140,7 @@ describe("GET /api/download/[assetId]", () => {
     });
 
     it("allows the buyer who purchased the product and streams the file", async () => {
-        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "pi-1" });
+        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "purchase-item-1" });
         mocks.fileAssetFindUnique.mockResolvedValue(
             makeFileAsset({
                 fileName: "guide.pdf",
@@ -152,8 +154,12 @@ describe("GET /api/download/[assetId]", () => {
         expect(mocks.purchaseItemFindFirst).toHaveBeenCalledWith({
             where: {
                 productId: "product-1",
-                purchase: { buyerId: userId },
+                purchase: {
+                    buyerId: userId,
+                    status: { in: ["PAID", "PARTIALLY_REFUNDED"] },
+                },
             },
+            select: { id: true },
         });
         expect(mocks.getCommands[0]).toEqual({
             Bucket: "devcart-private",
@@ -161,9 +167,21 @@ describe("GET /api/download/[assetId]", () => {
         });
         expect(res.headers.get("content-type")).toBe("application/pdf");
         expect(res.headers.get("content-disposition")).toBe(
-            'attachment; filename="guide.pdf"',
+            "attachment; filename=\"guide.pdf\"; filename*=UTF-8''guide.pdf",
         );
         expect(res.headers.get("content-length")).toBe("2048");
+    });
+
+    it("denies downloads when no active purchase exists", async () => {
+        mocks.purchaseItemFindFirst.mockResolvedValue(null);
+
+        const res = await callGet();
+
+        expect(res.status).toBe(403);
+        await expect(res.json()).resolves.toEqual({
+            error: "You haven't purchased this product",
+        });
+        expect(mocks.r2Send).not.toHaveBeenCalled();
     });
 
     it("allows the seller to download their own asset without a purchase", async () => {
@@ -179,13 +197,17 @@ describe("GET /api/download/[assetId]", () => {
         expect(mocks.purchaseItemFindFirst).toHaveBeenCalledWith({
             where: {
                 productId: "product-1",
-                purchase: { buyerId: userId },
+                purchase: {
+                    buyerId: userId,
+                    status: { in: ["PAID", "PARTIALLY_REFUNDED"] },
+                },
             },
+            select: { id: true },
         });
     });
 
     it("prefers the content type returned by R2 over the extension map", async () => {
-        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "pi-1" });
+        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "purchase-item-1" });
         mocks.r2Send.mockResolvedValue({
             Body: { transformToWebStream: () => new ReadableStream() },
             ContentType: "application/x-r2-type",
@@ -199,7 +221,7 @@ describe("GET /api/download/[assetId]", () => {
     });
 
     it("falls back to octet-stream for unknown extensions", async () => {
-        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "pi-1" });
+        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "purchase-item-1" });
         mocks.fileAssetFindUnique.mockResolvedValue(
             makeFileAsset({ fileName: "mystery.xyz" }),
         );
@@ -210,7 +232,7 @@ describe("GET /api/download/[assetId]", () => {
     });
 
     it("returns 500 when fetching the object from R2 fails", async () => {
-        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "pi-1" });
+        mocks.purchaseItemFindFirst.mockResolvedValue({ id: "purchase-item-1" });
         mocks.r2Send.mockRejectedValue(new Error("r2 down"));
 
         const res = await callGet();

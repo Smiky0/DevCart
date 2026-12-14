@@ -1,6 +1,12 @@
 "use client";
 
 import { addProduct } from "@/server/actions/product";
+import { DEFAULT_CATEGORIES } from "@/lib/categories";
+import {
+    MAX_COVER_IMAGE_SIZE,
+    MAX_PRODUCT_FILE_SIZE,
+    MAX_PRODUCT_IMAGES,
+} from "@/lib/upload/limits";
 import {
     ArrowLeftIcon,
     FileCloudIcon,
@@ -18,18 +24,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useState, useTransition } from "react";
 import { toast } from "sonner";
 
-const CATEGORIES = [
-    "Templates",
-    "Icons",
-    "Education",
-    "UI Kits",
-    "Illustrations",
-    "Fonts",
-    "Plugins",
-    "Other",
-];
-const MAX_FILE_SIZE = 150 * 1024 * 1024;
-const MAX_COVER_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_FILE_SIZE = MAX_PRODUCT_FILE_SIZE;
 
 function formatFileSize(bytes: number) {
     if (bytes < 1024) return bytes + " B";
@@ -41,13 +36,11 @@ export default function NewProductPage() {
     const router = useRouter();
     const [isPending, startTransition] = useTransition();
 
-    // Cover images state (previewUrl for display, key for R2 storage)
     const [coverImages, setCoverImages] = useState<{ previewUrl: string; key: string }[]>(
         [],
     );
     const [isUploadingImage, setIsUploadingImage] = useState(false);
 
-    // File asset state
     const [fileAsset, setFileAsset] = useState<{
         fileName: string;
         fileSize: number;
@@ -56,14 +49,12 @@ export default function NewProductPage() {
     const [isUploading, setIsUploading] = useState(false);
     const [dragActive, setDragActive] = useState(false);
 
-    // upload cover images to public R2 bucket
     const handleImageUpload = useCallback(async (files: FileList | File[]) => {
         setIsUploadingImage(true);
         try {
             const fileArray = Array.from(files);
-            if (fileArray.length > 5)
+            if (fileArray.length > MAX_PRODUCT_IMAGES)
                 return toast.warning("Can't upload more than 5 images.");
-            // validate file size and type
             for (const file of fileArray) {
                 if (file.size > MAX_COVER_IMAGE_SIZE) {
                     return toast.error(
@@ -76,24 +67,22 @@ export default function NewProductPage() {
             }
             const uploadResults = await Promise.all(
                 fileArray.map(async (file) => {
-                    // get the signed URL
                     const res = await fetch("/api/upload", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
                             filename: file.name,
                             fileType: file.type,
+                            fileSize: file.size,
                             isPrivate: false,
                         }),
                     });
-                    // show error if signed URL didnt generate
                     if (!res.ok) {
                         const err = await res.json();
                         toast.error(err.error || "Failed to get upload URL.");
                         return null;
                     }
                     const { url, key, metadata } = await res.json();
-                    // upload the file to R2 bucket
                     const uploadFile = await fetch(url, {
                         method: "PUT",
                         headers: {
@@ -103,12 +92,10 @@ export default function NewProductPage() {
                         },
                         body: file,
                     });
-                    // if file couldnt be uploaded
                     if (!uploadFile.ok) {
                         toast.error("Couldn't upload file to storage");
                         return null;
                     }
-                    // create a local preview URL for display
                     const previewUrl = URL.createObjectURL(file);
                     return { previewUrl, key };
                 }),
@@ -127,7 +114,6 @@ export default function NewProductPage() {
         }
     }, []);
 
-    // upload file to private R2 bucket (cloudflare server).
     const handleFileUpload = useCallback(async (file: File) => {
         setIsUploading(true);
         if (file.size > MAX_FILE_SIZE)
@@ -135,23 +121,21 @@ export default function NewProductPage() {
                 "File size can't be greater than " + MAX_FILE_SIZE / 1024 + "KB.",
             );
         try {
-            // get the signed URL
             const res = await fetch("/api/upload", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     filename: file.name,
                     fileType: file.type,
+                    fileSize: file.size,
                     isPrivate: true,
                 }),
             });
-            // show error if signed URL didnt generate
             if (!res.ok) {
                 const err = await res.json();
                 return toast.error(err.error || "Failed to get upload URL.");
             }
             const { url, key, metadata } = await res.json();
-            // upload the file to R2 bucket
             const uploadFile = await fetch(url, {
                 method: "PUT",
                 headers: {
@@ -161,11 +145,9 @@ export default function NewProductPage() {
                 },
                 body: file,
             });
-            // if file couldnt be uploaded
             if (!uploadFile.ok) {
                 return toast.error("Couldn't upload file to storage");
             }
-            // when file uploads
             setFileAsset({
                 fileName: file.name,
                 fileSize: file.size,
@@ -201,11 +183,8 @@ export default function NewProductPage() {
 
         const formData = new FormData(e.currentTarget);
 
-        // Append cover images as JSON
         formData.append("images", JSON.stringify(coverImages.map((img) => img.key)));
 
-        // Append file asset data as hidden fields.
-        // `fileAsset` is already known to be non-null by the guard above.
         formData.append("fileName", fileAsset.fileName);
         formData.append("fileSize", String(fileAsset.fileSize));
         formData.append("storageKey", fileAsset.storageKey);
@@ -223,7 +202,6 @@ export default function NewProductPage() {
 
     return (
         <div className="py-6 m-2 md:m-4 animate-fade-in-up">
-            {/* Back link */}
             <Link
                 href="/studio"
                 className="inline-flex items-center gap-2 text-sm font-medium text-foreground/80 hover:text-primary transition-colors duration-200 group mb-8"
@@ -232,7 +210,6 @@ export default function NewProductPage() {
                 Back to Dashboard
             </Link>
 
-            {/* Header */}
             <div className="mb-8 mt-4">
                 <h1 className="text-3xl font-bold text-foreground tracking-tight">
                     New Product
@@ -242,17 +219,14 @@ export default function NewProductPage() {
                 </p>
             </div>
 
-            {/* Form */}
             <form onSubmit={handleSubmit}>
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                    {/* Left Column — Product Details */}
                     <div className="lg:col-span-2 space-y-6">
                         <div className="bg-surface border border-border/60 rounded-2xl shadow-sm p-6 sm:p-8 space-y-6">
                             <h2 className="text-lg font-semibold text-foreground">
                                 Product Details
                             </h2>
 
-                            {/* Title */}
                             <div>
                                 <label
                                     htmlFor="title"
@@ -275,7 +249,6 @@ export default function NewProductPage() {
                                 />
                             </div>
 
-                            {/* Description */}
                             <div>
                                 <label
                                     htmlFor="description"
@@ -298,9 +271,7 @@ export default function NewProductPage() {
                                 />
                             </div>
 
-                            {/* Price & Category row */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                {/* Price */}
                                 <div>
                                     <label
                                         htmlFor="price"
@@ -311,11 +282,11 @@ export default function NewProductPage() {
                                             weight="duotone"
                                             className="text-primary"
                                         />
-                                        Price (USD)
+                                        Price (INR)
                                     </label>
                                     <div className="relative">
                                         <span className="absolute left-4 top-1/2 -translate-y-1/2 text-sm text-muted font-medium">
-                                            $
+                                            ₹
                                         </span>
                                         <input
                                             id="price"
@@ -330,7 +301,6 @@ export default function NewProductPage() {
                                     </div>
                                 </div>
 
-                                {/* Category */}
                                 <div>
                                     <label
                                         htmlFor="category"
@@ -353,9 +323,9 @@ export default function NewProductPage() {
                                         <option value="" disabled>
                                             Select a category
                                         </option>
-                                        {CATEGORIES.map((cat) => (
-                                            <option key={cat} value={cat}>
-                                                {cat}
+                                        {DEFAULT_CATEGORIES.map((cat) => (
+                                            <option key={cat.slug} value={cat.name}>
+                                                {cat.name}
                                             </option>
                                         ))}
                                     </select>
@@ -363,7 +333,6 @@ export default function NewProductPage() {
                             </div>
                         </div>
 
-                        {/* File Asset Upload Card */}
                         <div className="bg-surface border border-border/60 rounded-2xl shadow-sm p-6 sm:p-8 space-y-4">
                             <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
                                 <UploadIcon
@@ -453,9 +422,7 @@ export default function NewProductPage() {
                         </div>
                     </div>
 
-                    {/* Right Column — Images & Actions */}
                     <div className="space-y-6">
-                        {/* Cover Images Card */}
                         <div className="bg-surface border border-border/60 rounded-2xl shadow-sm p-6 space-y-4">
                             <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
                                 <ImagesIcon
@@ -470,7 +437,6 @@ export default function NewProductPage() {
                                 the thumbnail.
                             </p>
 
-                            {/* Upload zone */}
                             <div className="relative flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-border/60 hover:border-primary/40 hover:bg-surface-alt/40 py-8 px-4 transition-all duration-200 cursor-pointer">
                                 <input
                                     type="file"
@@ -514,7 +480,6 @@ export default function NewProductPage() {
                                 }
                             </p>
 
-                            {/* Image previews grid */}
                             {coverImages.length > 0 && (
                                 <div className="grid grid-cols-2 gap-2">
                                     {coverImages.map((img, i) => (
@@ -551,7 +516,6 @@ export default function NewProductPage() {
                             )}
                         </div>
 
-                        {/* Actions Card */}
                         <div className="bg-surface border border-border/60 rounded-2xl shadow-sm p-6 space-y-3">
                             <button
                                 type="submit"

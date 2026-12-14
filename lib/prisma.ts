@@ -8,26 +8,10 @@ const globalForPrisma = global as unknown as {
 
 const DATABASE_URL = process.env.DATABASE_URL ?? "";
 
-/**
- * `withAccelerate()` only accepts `prisma://` / `prisma+postgres://` URLs and
- * throws on anything else, which means the app cannot boot against the local
- * Docker Postgres used by tooling and load tests. Detect a plain Postgres URL
- * and talk to it directly through the pg driver adapter instead.
- *
- * Production behaviour is unchanged: an accelerate URL still goes through the
- * extension, including its caching (`cacheStrategy`) features.
- */
 function usesAccelerate(url: string): boolean {
     return url.startsWith("prisma://") || url.startsWith("prisma+postgres://");
 }
 
-/**
- * Pool size for the pg driver adapter. Defaults to the pg driver's own
- * default of 10, so behaviour is unchanged unless DATABASE_POOL_SIZE is set.
- * Raise it only when Postgres `max_connections` has headroom: each process in
- * a multi-process deployment opens its own pool, so total connections are
- * poolSize x processCount.
- */
 function poolSize(): number {
     const raw = process.env.DATABASE_POOL_SIZE;
     if (!raw) return 10;

@@ -1,19 +1,3 @@
-/**
- * Pagination benchmark against a bulk-seeded database.
- *
- * ⚠️ ISOLATED BY DESIGN: only runs against the LOCAL Docker Postgres
- * (same guard as seed-bulk). Never points at hosted databases.
- *
- * Compares keyset (cursor) paging vs classic OFFSET paging at increasing
- * page depths, using identical SQL shapes so PostgreSQL performance is
- * directly comparable. Run AFTER `pnpm db:up && pnpm seed:bulk`.
- *
- * Options:
- *   BENCH_DEPTH   deepest page offset to probe (default 100000)
- *   BENCH_SAMPLES pages fetched per strategy/depth (default 20)
- *
- * Usage: pnpm db:up && pnpm seed:bulk && pnpm bench:pagination
- */
 import "dotenv/config";
 import { PrismaClient } from "../lib/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -52,7 +36,6 @@ function median(values: number[]): number {
 }
 
 async function timeKeyset(offset: number, samples: number): Promise<number> {
-    // anchor cursor: row that would be first on the target page
     const anchorRows = await prisma.$queryRawUnsafe<{ updatedAt: Date; id: string }[]>(
         `SELECT "updatedAt", "id" FROM "Product"
          ORDER BY "updatedAt" DESC, "id" DESC
@@ -65,7 +48,6 @@ async function timeKeyset(offset: number, samples: number): Promise<number> {
     const timings: number[] = [];
     for (let i = 0; i < samples; i++) {
         const t0 = performance.now();
-        // row-value comparison, same as lib/products.ts
         await prisma.$queryRawUnsafe<unknown[]>(
             `SELECT "id" FROM "Product"
              WHERE ("updatedAt", "id") < ($1, $2)

@@ -1,0 +1,1 @@
+ALTER TABLE "Purchase" ADD COLUMN "currency" TEXT NOT NULL DEFAULT 'usd';

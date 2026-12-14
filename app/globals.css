@@ -46,12 +46,10 @@ body {
     min-height: 100vh;
 }
 
-/* Smooth scrolling */
 html {
     scroll-behavior: smooth;
 }
 
-/* Custom scrollbar */
 ::-webkit-scrollbar {
     width: 8px;
 }
@@ -69,7 +67,6 @@ html {
     background: var(--primary);
 }
 
-/* Subtle page entrance animation */
 @keyframes fadeInUp {
     from {
         opacity: 0;
@@ -86,7 +83,6 @@ html {
     animation: fadeInUp 0.4s ease-out;
 }
 
-/* Skeleton loading shimmer */
 @keyframes shimmer {
     0% {
         background-position: -200% 0;

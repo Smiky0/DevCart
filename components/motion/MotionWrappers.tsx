@@ -4,10 +4,6 @@ import { type ReactNode } from "react";
 
 const ease = [0.22, 1, 0.36, 1] as [number, number, number, number];
 
-/**
- * Wraps a card with staggered fade-in entrance animation.
- * Pass `index` to create a stagger effect across siblings.
- */
 export function AnimatedCard({
     children,
     index = 0,
@@ -30,9 +26,6 @@ export function AnimatedCard({
     );
 }
 
-/**
- * Generic fade-in with directional slide.
- */
 export function FadeIn({
     children,
     delay = 0,
@@ -63,9 +56,6 @@ export function FadeIn({
     );
 }
 
-/**
- * Scale-in animation — great for images and hero elements.
- */
 export function ScaleIn({
     children,
     delay = 0,
@@ -87,9 +77,6 @@ export function ScaleIn({
     );
 }
 
-/**
- * Animated counter for prices/numbers — provides a pop effect.
- */
 export function PopIn({
     children,
     delay = 0,

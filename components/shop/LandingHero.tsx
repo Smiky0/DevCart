@@ -18,7 +18,6 @@ export default function LandingHero() {
     return (
         <section className="relative px-6 py-12 md:py-24 max-w-7xl mx-auto overflow-hidden">
             <div className="grid lg:grid-cols-2 gap-12 items-center">
-                {/* Left Content */}
                 <div className="z-10">
                     <span className="inline-block px-4 py-1.5 mb-6 rounded-full bg-primary/10 text-primary font-semibold text-xs uppercase tracking-widest">
                         Digital Marketplace V1.1
@@ -48,7 +47,6 @@ export default function LandingHero() {
                     </div>
                 </div>
 
-                {/* Right - Product img Grid */}
                 <div className="relative hidden lg:block">
                     <div className="absolute -top-12 -right-12 w-64 h-64 bg-primary/5 rounded-full blur-3xl"></div>
                     <div className="absolute -bottom-12 -left-12 w-64 h-64 bg-surface/5 rounded-full blur-3xl"></div>

@@ -1,66 +1,63 @@
 import { BuyButton } from "@/components/products/buttons/BuyButton";
-import ProductCard from "@/components/products/ProductCard";
+import { CartItemCard } from "@/components/cart/CartItemCard";
 import { AnimatedCard, FadeIn, PopIn } from "@/components/motion/MotionWrappers";
-import { auth } from "@/lib/auth";
-import prisma from "@/lib/prisma";
-import { formatPrice, getImageUrl } from "@/lib/utils";
+import { getSessionUser } from "@/lib/auth/session";
+import { getCartSnapshot } from "@/lib/cart/queries";
+import { formatCurrency } from "@/lib/currency";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { CaretDoubleLeftIcon, ShoppingCartIcon } from "@phosphor-icons/react/dist/ssr";
 
-export default async function ItemsPage() {
-    // get the userid from userauth
-    const session = await auth();
-    if (!session) {
-        return redirect("/api/auth/signin");
+export default async function CartPage() {
+    const user = await getSessionUser();
+    if (!user) {
+        return redirect("/signin");
     }
-    const userId = session.user?.id;
+    const userId = user.id;
 
-    // get the cartitems using userID
-    const cartItems = await prisma.cartItem.findMany({
-        where: {
-            cart: { userId: userId },
-        },
-        include: {
-            product: true,
-        },
-        cacheStrategy: { ttl: 60, swr: 20 },
-    });
-    // find total price of cart items.
-    const totalPrice = cartItems.reduce((acc, item) => {
-        return acc + item.product.price;
-    }, 0);
+    const { lines } = await getCartSnapshot(userId);
+    const purchasableLines = lines.filter((line) => !line.issue);
+    const totalPrice = purchasableLines.reduce((total, line) => total + line.price, 0);
+
     return (
         <div className="py-6">
             <FadeIn>
-                <h1 className="text-3xl font-bold text-foreground mb-6">Your Cart</h1>
+                <h1 className="mb-6 text-3xl font-bold text-foreground">Your Cart</h1>
             </FadeIn>
-            {cartItems.length ? (
+
+            {purchasableLines.length > 0 ? (
                 <FadeIn delay={0.1}>
-                    <div className="flex flex-col md:flex-row gap-3 items-center justify-between w-full bg-surface border border-border/60 rounded-2xl px-6 py-4 shadow-sm mb-8">
+                    <div className="mb-8 flex w-full flex-col items-center justify-between gap-3 rounded-2xl border border-border/60 bg-surface px-6 py-4 shadow-sm md:flex-row">
                         <div className="flex items-center gap-6 text-sm font-medium text-foreground">
                             <span className="flex items-center gap-2">
                                 <PopIn delay={0.2}>
-                                    <span className="w-8 h-8 rounded-xl bg-primary/10 text-primary flex items-center justify-center text-sm font-bold">
-                                        {cartItems.length}
+                                    <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary/10 text-sm font-bold text-primary">
+                                        {purchasableLines.length}
                                     </span>
                                 </PopIn>
                                 item(s)
                             </span>
                             <PopIn delay={0.25}>
                                 <span className="text-2xl font-bold text-foreground">
-                                    ${formatPrice(totalPrice)}
+                                    {formatCurrency(totalPrice)}
                                 </span>
                             </PopIn>
                         </div>
                         <BuyButton price={totalPrice} />
                     </div>
                 </FadeIn>
+            ) : lines.length > 0 ? (
+                <FadeIn delay={0.1}>
+                    <div className="mb-8 rounded-2xl border border-danger/20 bg-danger/5 px-6 py-4 text-sm font-medium text-danger">
+                        None of these items can be purchased. Remove the unavailable items
+                        to continue.
+                    </div>
+                </FadeIn>
             ) : (
                 <FadeIn delay={0.1}>
-                    <div className="text-center py-16">
+                    <div className="py-16 text-center">
                         <PopIn delay={0.15}>
-                            <div className="w-20 h-20 mx-auto mb-4 rounded-full bg-primary/10 flex items-center justify-center">
+                            <div className="mx-auto mb-4 flex h-20 w-20 items-center justify-center rounded-full bg-primary/10">
                                 <ShoppingCartIcon
                                     weight="duotone"
                                     size={40}
@@ -68,34 +65,27 @@ export default async function ItemsPage() {
                                 />
                             </div>
                         </PopIn>
-                        <p className="text-lg text-muted mb-2">Your cart is empty</p>
+                        <p className="mb-2 text-lg text-muted">Your cart is empty</p>
                         <Link
                             href={"/"}
-                            className="flex items-center justify-center gap-2 text-primary font-medium hover:text-primary-dark transition-colors"
+                            className="flex items-center justify-center gap-2 font-medium text-primary transition-colors hover:text-primary-dark"
                         >
                             <CaretDoubleLeftIcon />
-                            <span className="leading-none pb-px">Browse products</span>
+                            <span className="pb-px leading-none">Browse products</span>
                         </Link>
                     </div>
                 </FadeIn>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                {cartItems.map((item, index) => (
-                    <AnimatedCard key={item.id} index={index}>
-                        <ProductCard
-                            id={item.product.id}
-                            title={item.product.title}
-                            category={item.product.category}
-                            price={item.product.price}
-                            imageUrl={getImageUrl(item.product.images[0])}
-                            cartItemId={item.id}
-                            addItem={false}
-                            userId={userId}
-                        />
-                    </AnimatedCard>
-                ))}
-            </div>
+            {lines.length > 0 ? (
+                <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                    {lines.map((line, index) => (
+                        <AnimatedCard key={line.id} index={index}>
+                            <CartItemCard line={line} userId={userId} />
+                        </AnimatedCard>
+                    ))}
+                </div>
+            ) : null}
         </div>
     );
 }

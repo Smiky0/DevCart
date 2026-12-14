@@ -1,8 +1,57 @@
 import { withSentryConfig } from "@sentry/nextjs";
 import type { NextConfig } from "next";
 
+const isProduction = process.env.NODE_ENV === "production";
+const imageHostUrl = process.env.NEXT_PUBLIC_IMAGE_HOST
+    ? new URL(process.env.NEXT_PUBLIC_IMAGE_HOST)
+    : null;
+
+const scriptSrc = [
+    "'self'",
+    "'unsafe-inline'",
+    ...(isProduction ? [] : ["'unsafe-eval'"]),
+    "https://js.stripe.com",
+    "https://va.vercel-scripts.com",
+].join(" ");
+
+const imgSrc = [
+    "'self'",
+    "blob:",
+    "data:",
+    "https://*.r2.dev",
+    ...(imageHostUrl ? [imageHostUrl.origin] : []),
+    "https://avatars.githubusercontent.com",
+    "https://lh3.googleusercontent.com",
+].join(" ");
+
+const connectSrc = [
+    "'self'",
+    "https://api.stripe.com",
+    "https://sentry.io",
+    "https://*.ingest.sentry.io",
+    "https://*.vercel-insights.com",
+].join(" ");
+
+const remotePatterns: NonNullable<NextConfig["images"]>["remotePatterns"] = [
+    ...(imageHostUrl
+        ? [
+              {
+                  protocol:
+                      imageHostUrl.protocol === "http:"
+                          ? ("http" as const)
+                          : ("https" as const),
+                  hostname: imageHostUrl.hostname,
+                  pathname: "/uploads/**",
+              },
+          ]
+        : []),
+    {
+        protocol: "https",
+        hostname: "*.r2.dev",
+    },
+];
+
 const nextConfig: NextConfig = {
-    // emit a self-contained server bundle for the Docker image
     output: "standalone",
 
     async headers() {
@@ -38,12 +87,12 @@ const nextConfig: NextConfig = {
                         key: "Content-Security-Policy",
                         value: [
                             "default-src 'self'",
-                            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://js.stripe.com",
+                            `script-src ${scriptSrc}`,
                             "worker-src 'self' blob:",
                             "style-src 'self' 'unsafe-inline'",
-                            "img-src 'self' blob: data: https://*.r2.dev https://cdn.devcart.pinenodes.com https://avatars.githubusercontent.com https://lh3.googleusercontent.com",
+                            `img-src ${imgSrc}`,
                             "font-src 'self'",
-                            "connect-src 'self' https://api.stripe.com https://sentry.io https://*.ingest.sentry.io",
+                            `connect-src ${connectSrc}`,
                             "frame-src 'self' https://js.stripe.com",
                             "frame-ancestors 'self'",
                         ].join("; "),
@@ -53,20 +102,9 @@ const nextConfig: NextConfig = {
         ];
     },
     images: {
-        minimumCacheTTL: 60 * 60 * 24 * 30, // 30 days
-        remotePatterns: [
-            {
-                protocol: "https",
-                hostname: "cdn.devcart.pinenodes.com",
-                pathname: "/uploads/**",
-            },
-            {
-                protocol: "https",
-                hostname: "*.r2.dev",
-            },
-        ],
+        minimumCacheTTL: 60 * 60 * 24 * 30,
+        remotePatterns,
     },
-    // optimize for phospohorus icon to load only modules that are used
     experimental: {
         optimizePackageImports: ["@phosphor-icons/react"],
         serverActions: {
@@ -76,38 +114,20 @@ const nextConfig: NextConfig = {
 };
 
 export default withSentryConfig(nextConfig, {
-    // For all available options, see:
-    // https://www.npmjs.com/package/@sentry/webpack-plugin#options
-
     org: "smik-6j",
 
     project: "devcart-nextjs",
 
-    // Only print logs for uploading source maps in CI
     silent: !process.env.CI,
 
-    // For all available options, see:
-    // https://docs.sentry.io/platforms/javascript/guides/nextjs/manual-setup/
-
-    // Upload a larger set of source maps for prettier stack traces (increases build time)
     widenClientFileUpload: true,
 
-    // Route browser requests to Sentry through a Next.js rewrite to circumvent ad-blockers.
-    // This can increase your server load as well as your hosting bill.
-    // Note: Check that the configured route will not match with your Next.js middleware, otherwise reporting of client-
-    // side errors will fail.
     tunnelRoute: "/monitoring",
 
     webpack: {
-        // Enables automatic instrumentation of Vercel Cron Monitors. (Does not yet work with App Router route handlers.)
-        // See the following for more information:
-        // https://docs.sentry.io/product/crons/
-        // https://vercel.com/docs/cron-jobs
         automaticVercelMonitors: true,
 
-        // Tree-shaking options for reducing bundle size
         treeshake: {
-            // Automatically tree-shake Sentry logger statements to reduce bundle size
             removeDebugLogging: true,
         },
     },

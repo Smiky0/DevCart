@@ -58,19 +58,13 @@ describe("lib/clientIp", () => {
         });
 
         it("shares one bucket when the chain is shorter than the hop count", () => {
-            // Trusting the leftmost entry here would hand the rate-limit key
-            // back to the client, which is the hole this module closes.
             process.env.TRUST_PROXY_HOPS = "3";
             expect(resolveClientIp("203.0.113.7, 70.41.3.18")).toBe("anonymous");
         });
 
         it("walks the chain by hop count", () => {
             process.env.TRUST_PROXY_HOPS = "2";
-            // client sent a forged entry, then each of the 2 proxies appended
-            // the peer it saw: [forged, client, proxy1].
             expect(resolveClientIp("1.1.1.1, 2.2.2.2, 3.3.3.3")).toBe("2.2.2.2");
-            // Exactly two entries means both proxy-written hops are present, so
-            // the leftmost entry is genuinely the client address.
             expect(resolveClientIp("2.2.2.2, 3.3.3.3")).toBe("2.2.2.2");
         });
 

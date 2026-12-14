@@ -1,18 +1,11 @@
-import prisma from "@/lib/prisma";
-import { decodeOrderItems } from "@/lib/orderMetadata";
+import { fulfillCheckoutSession } from "@/lib/checkout/fulfillment";
+import { scheduleOutboxProcessing } from "@/lib/email/outbox";
+import { closeDispute, openDispute, recordRefund } from "@/lib/purchases/service";
 import { stripe } from "@/lib/stripe";
+import { getPaymentIntentId } from "@/lib/stripe/ids";
 import type Stripe from "stripe";
 import { NextRequest, NextResponse } from "next/server";
 
-/**
- * Stripe webhook fulfillment.
- *
- * Orders are fulfilled exclusively here — driven by Stripe's signed event —
- * and strictly from the item snapshot captured at checkout time. This means:
- * - buyers who never return to /checkout/results still get their products;
- * - items added to the cart after checkout can never be "fulfilled" unpaid.
- * Replays are safe: a Purchase row is keyed by the Stripe session id.
- */
 export async function POST(request: NextRequest) {
     const signature = request.headers.get("stripe-signature");
     const payload = await request.text();
@@ -32,89 +25,83 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Invalid webhook signature" }, { status: 400 });
     }
 
-    if (
-        event.type === "checkout.session.completed" ||
-        event.type === "checkout.session.async_payment_succeeded"
-    ) {
-        try {
-            await fulfillCheckoutSession(event.data.object);
-        } catch (err) {
-            // Return a 5xx so Stripe retries this delivery.
-            console.error(`Failed to fulfill Stripe session:`, err);
-            return NextResponse.json(
-                { error: "Webhook processing failed" },
-                { status: 500 },
-            );
-        }
+    try {
+        await handleEvent(event);
+    } catch (error) {
+        console.error(`Failed to process Stripe event ${event.id}:`, error);
+        return NextResponse.json({ error: "Webhook processing failed" }, { status: 500 });
     }
 
     return NextResponse.json({ received: true });
 }
 
-async function fulfillCheckoutSession(session: Stripe.Checkout.Session) {
-    const sessionId = session.id;
-    const userId = session.metadata?.userId;
-    const cartId = session.metadata?.cartId;
+async function handleEvent(event: Stripe.Event): Promise<void> {
+    switch (event.type) {
+        case "checkout.session.completed":
+        case "checkout.session.async_payment_succeeded":
+            await fulfillCheckoutSession(event.data.object, event.id);
+            break;
+        case "charge.refunded":
+            await handleRefund(event.data.object, event.id);
+            break;
+        case "charge.dispute.created":
+            await handleDisputeOpened(event.data.object, event.id);
+            break;
+        case "charge.dispute.closed":
+            await handleDisputeClosed(event.data.object, event.id);
+            break;
+    }
+}
 
-    if (!userId || !cartId) {
-        console.error(`Stripe session ${sessionId} has incomplete metadata`);
+async function handleRefund(charge: Stripe.Charge, stripeEventId: string): Promise<void> {
+    const paymentIntentId = getPaymentIntentId(charge.payment_intent);
+    if (!paymentIntentId) {
+        console.error(`Charge ${charge.id} has no payment intent; skipping refund`);
         return;
     }
 
-    if (session.payment_status !== "paid") {
-        return;
-    }
-
-    const snapshot = decodeOrderItems(session.metadata ?? {});
-    if (!snapshot || snapshot.length === 0) {
-        console.error(
-            `Stripe session ${sessionId} has no valid item snapshot; skipping fulfillment`,
-        );
-        return;
-    }
-
-    // Fast path: already fulfilled by an earlier delivery of this event.
-    const existing = await prisma.purchase.findUnique({
-        where: { stripeSessionId: sessionId },
-        select: { id: true },
+    await recordRefund({
+        paymentIntentId,
+        refundedAmount: charge.amount_refunded,
+        stripeEventId,
     });
-    if (existing) {
+    scheduleOutboxProcessing();
+}
+
+async function handleDisputeOpened(
+    dispute: Stripe.Dispute,
+    stripeEventId: string,
+): Promise<void> {
+    const paymentIntentId = getPaymentIntentId(dispute.payment_intent);
+    if (!paymentIntentId) {
+        console.error(`Dispute ${dispute.id} has no payment intent; skipping`);
         return;
     }
 
-    try {
-        await prisma.$transaction(async (tx) => {
-            await tx.purchase.create({
-                data: {
-                    buyerId: userId,
-                    stripeSessionId: sessionId,
-                    // snapshot amounts are already integer cents
-                    totalAmount: snapshot.reduce((sum, i) => sum + i.amountCents, 0),
-                    items: {
-                        create: snapshot.map((item) => ({
-                            productId: item.productId,
-                            sellerId: item.sellerId,
-                            price: item.amountCents,
-                        })),
-                    },
-                },
-            });
+    await openDispute({
+        paymentIntentId,
+        disputeId: dispute.id,
+        amount: dispute.amount,
+        stripeEventId,
+    });
+    scheduleOutboxProcessing();
+}
 
-            // Clear only the purchased lines from the cart; anything added
-            // after checkout stays put.
-            await tx.cartItem.deleteMany({
-                where: {
-                    cartId,
-                    productId: { in: snapshot.map((i) => i.productId) },
-                },
-            });
-        });
-    } catch (err) {
-        // Concurrent duplicate delivery lost the race on the unique key —
-        // the order is already fulfilled, treat as success.
-        if ((err as { code?: string })?.code === "P2002") {
-            return;
-        }
-        throw err;
+async function handleDisputeClosed(
+    dispute: Stripe.Dispute,
+    stripeEventId: string,
+): Promise<void> {
+    const paymentIntentId = getPaymentIntentId(dispute.payment_intent);
+    if (!paymentIntentId) {
+        console.error(`Dispute ${dispute.id} has no payment intent; skipping`);
+        return;
     }
+
+    await closeDispute({
+        paymentIntentId,
+        disputeId: dispute.id,
+        disputeStatus: dispute.status,
+        stripeEventId,
+    });
+    scheduleOutboxProcessing();
 }

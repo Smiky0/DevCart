@@ -2,7 +2,7 @@ name: CI
 
 on:
     push:
-        branches: [main]
+        branches: [main, master]
     pull_request:
 
 env:
@@ -25,20 +25,35 @@ jobs:
                   node-version: 22
                   cache: pnpm
 
-            - run: pnpm install --no-frozen-lockfile
+            - run: pnpm install --frozen-lockfile
 
             - run: pnpm lint
 
-            - run: npx tsc --noEmit
+            - run: pnpm format:check
+
+            - run: pnpm exec tsc --noEmit
 
             - run: pnpm test
 
             - run: pnpm build
               env:
                   NEXT_TELEMETRY_DISABLED: 1
+                  DATABASE_URL: postgresql://postgres:postgres@localhost:5432/devcart_test
+                  AUTH_SECRET: ci-build-only-secret
+                  UPSTASH_REDIS_REST_URL: https://ci.upstash.io
+                  UPSTASH_REDIS_REST_TOKEN: ci-build-token
+                  R2_ACCOUNT_ID: ci-account
+                  R2_ACCESS_KEY_ID: ci-access-key
+                  R2_SECRET_ACCESS_KEY: ci-secret-key
+                  R2_PUBLIC_BUCKET: ci-public
+                  R2_PRIVATE_BUCKET: ci-private
+                  STRIPE_SECRET_KEY: sk_test_ci
+                  STRIPE_WEBHOOK_SECRET: whsec_ci
+                  NEXT_PUBLIC_APP_URL: http://localhost:3000
+                  NEXT_PUBLIC_IMAGE_HOST: https://cdn.example.com
 
     integration:
-        name: Pagination integration tests (real Postgres)
+        name: Integration tests (real Postgres)
         runs-on: ubuntu-latest
         services:
             postgres:
@@ -68,20 +83,18 @@ jobs:
                   node-version: 22
                   cache: pnpm
 
-            - run: pnpm install --no-frozen-lockfile
+            - run: pnpm install --frozen-lockfile
 
-            # apply the real migration chain to the fresh service database,
-            # then run the suite
-            - run: npx prisma migrate deploy
+            - run: pnpm exec prisma migrate deploy
               env:
                   DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
 
             - run: pnpm test:integration
 
     docker:
-        name: Docker build (and push on main)
+        name: Docker build (and push on the default branch)
         runs-on: ubuntu-latest
-        needs: [quality]
+        needs: [quality, integration]
         permissions:
             contents: read
             packages: write
@@ -95,14 +108,17 @@ jobs:
                   registry: ${{ env.REGISTRY }}
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
-              if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+              if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
 
             - uses: docker/build-push-action@v6
               with:
                   context: .
-                  push: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+                  push: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
                   tags: |
                       ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
                       ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+                  build-args: |
+                      NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL || 'http://localhost:3000' }}
+                      NEXT_PUBLIC_IMAGE_HOST=${{ vars.NEXT_PUBLIC_IMAGE_HOST || 'https://cdn.example.com' }}
                   cache-from: type=gha
                   cache-to: type=gha,mode=max

@@ -1,7 +1,7 @@
-import DeleteProductButton from "./buttons/DeleteProductButton";
+import ProductLifecycleActions from "./ProductLifecycleActions";
 import Image from "next/image";
 import Link from "next/link";
-import { formatPrice } from "@/lib/utils";
+import { formatCurrency } from "@/lib/currency";
 
 interface ProductCardDashboardProps {
     id: string;
@@ -11,7 +11,15 @@ interface ProductCardDashboardProps {
     price: number;
     soldItems: number;
     totalProfit: number;
+    isPublished: boolean;
+    isArchived: boolean;
 }
+
+const STATUS_STYLES = {
+    archived: "bg-muted/10 text-muted",
+    draft: "bg-accent/10 text-accent",
+    published: "bg-success/10 text-success",
+};
 
 function ProductCardDashboard({
     id,
@@ -21,13 +29,20 @@ function ProductCardDashboard({
     price,
     soldItems,
     totalProfit,
+    isPublished,
+    isArchived,
 }: ProductCardDashboardProps) {
+    const status = isArchived
+        ? { label: "Archived", style: STATUS_STYLES.archived }
+        : isPublished
+          ? { label: "Published", style: STATUS_STYLES.published }
+          : { label: "Draft", style: STATUS_STYLES.draft };
+
     return (
         <div className="grid grid-cols-1 sm:grid-cols-14 gap-2 sm:gap-4 items-center px-6 py-4 hover:bg-primary/5 transition-colors duration-150">
-            {/* Product info */}
             <Link
                 href={`/product/${id}`}
-                className="sm:col-span-4 flex items-center gap-3"
+                className="sm:col-span-3 flex items-center gap-3"
             >
                 {productImage ? (
                     <div className="relative w-10 h-10 rounded-lg overflow-hidden bg-surface-alt shrink-0">
@@ -51,37 +66,44 @@ function ProductCardDashboard({
                 </span>
             </Link>
 
-            {/* Category */}
+            <div className="sm:col-span-2">
+                <span
+                    className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ${status.style}`}
+                >
+                    {status.label}
+                </span>
+            </div>
+
             <div className="sm:col-span-2">
                 <span className="inline-block rounded-full bg-primary/10 text-primary px-2.5 py-0.5 text-xs font-medium">
                     {category}
                 </span>
             </div>
 
-            {/* Price */}
             <div className="sm:col-span-2 text-right">
                 <span className="text-sm font-semibold text-foreground">
-                    ${formatPrice(price)}
+                    {formatCurrency(price)}
                 </span>
             </div>
 
-            {/* Sold count */}
-            <div className="sm:col-span-2 text-right">
+            <div className="sm:col-span-1 text-right">
                 <span className="text-sm text-muted">{soldItems} sold</span>
             </div>
 
-            {/* Total Profit */}
-            <div className="sm:col-span-3 text-right">
+            <div className="sm:col-span-2 text-right">
                 <span
                     className={`text-sm font-semibold ${totalProfit > 0 ? "text-success" : "text-muted"}`}
                 >
-                    ${formatPrice(totalProfit)}
+                    {formatCurrency(totalProfit)}
                 </span>
             </div>
 
-            {/* Delete */}
-            <div className="sm:col-span-1 flex justify-end">
-                <DeleteProductButton productId={id} />
+            <div className="sm:col-span-2">
+                <ProductLifecycleActions
+                    productId={id}
+                    isPublished={isPublished}
+                    isArchived={isArchived}
+                />
             </div>
         </div>
     );

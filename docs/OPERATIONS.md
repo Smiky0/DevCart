@@ -38,7 +38,8 @@ pnpm build
 node .next/standalone/server.js
 ```
 
-or `pnpm start:standalone` which sets `PORT` and runs that entrypoint.
+or `pnpm start:standalone`, which runs that entrypoint. It does not set `PORT` or
+`HOSTNAME`; export them yourself (the Docker image sets both).
 
 ---
 
@@ -68,14 +69,37 @@ proxy, raise the limit in `lib/ratelimit.ts` rather than trusting the header.
 
 ---
 
-## `AUTH_TRUST_HOST` (required when self-hosting)
+## Better Auth base URL and secret
 
-Outside Vercel, NextAuth throws `UntrustedHost` unless `AUTH_TRUST_HOST=true`.
-The failure is silent and ugly: `auth()` throws, the error boundary renders a
-shell, and the response is **HTTP 200**, so uptime monitors see a healthy page
-while the user sees a broken one. Auth-gated routes stop redirecting.
+Better Auth derives its origin from `NEXT_PUBLIC_APP_URL` and accepts that origin
+as trusted. Set it to the exact public URL in every deployment; OAuth callbacks
+are built from it (`/api/auth/callback/github` and `/api/auth/callback/google`).
 
-Set `AUTH_TRUST_HOST=true` in any self-hosted or Docker deployment.
+`AUTH_SECRET` is the fallback signing secret when `BETTER_AUTH_SECRET` is unset.
+Use a long random value, and rotate it only with a plan to invalidate sessions.
+
+Better Auth must receive the Prisma adapter through the `database` option.
+The legacy `adapter` key is silently ignored and falls back to in-memory storage.
+
+---
+
+## Build-time public environment
+
+`NEXT_PUBLIC_APP_URL` and `NEXT_PUBLIC_IMAGE_HOST` are inlined by Next.js at
+build time. For container deployments, pass them as Docker build arguments (the
+CI workflow reads them from the `NEXT_PUBLIC_APP_URL` and
+`NEXT_PUBLIC_IMAGE_HOST` repository variables):
+
+```bash
+docker build \
+  --build-arg NEXT_PUBLIC_APP_URL=https://your-app.example.com \
+  --build-arg NEXT_PUBLIC_IMAGE_HOST=https://your-bucket.r2.dev \
+  -t devcart .
+```
+
+`NEXT_PUBLIC_IMAGE_HOST` also feeds the CSP `img-src` allowlist and the
+Next.js `images.remotePatterns` entry, so a stale value breaks images after a
+deploy. Changing either value requires rebuilding and redeploying the image.
 
 ---
 

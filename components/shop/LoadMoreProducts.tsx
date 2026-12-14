@@ -7,8 +7,10 @@ import { useRef, useState } from "react";
 
 interface ShopProduct {
     id: string;
+    slug: string;
     title: string;
     category: string;
+    categorySlug: string;
     price: number;
     images: string[];
 }
@@ -20,11 +22,6 @@ interface LoadMoreProductsProps {
     userId?: string | null;
 }
 
-/**
- * Client-side continuation of the keyset-paginated product grid.
- * Fetches the next page from the /api/products BFF route using the
- * signed cursor and appends the cards to the server-rendered grid.
- */
 export default function LoadMoreProducts({
     initialCursor,
     category,
@@ -53,7 +50,6 @@ export default function LoadMoreProducts({
 
             setItems((prev) => [...prev, ...page.items]);
             setCursor(page.nextCursor);
-            // keep the footer visible below freshly appended content
             requestAnimationFrame(() =>
                 sentinel.current?.scrollIntoView({
                     behavior: "smooth",
@@ -74,6 +70,7 @@ export default function LoadMoreProducts({
                     <ProductCard
                         key={product.id}
                         id={product.id}
+                        slug={product.slug}
                         title={product.title}
                         category={product.category}
                         price={product.price}

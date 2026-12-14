@@ -34,7 +34,6 @@ export default function DownloadAssetButton({
                 throw new Error(data?.error || "Couldn't download — file may not exist.");
             }
 
-            // Trigger browser download from the response blob
             const blob = await res.blob();
             const url = URL.createObjectURL(blob);
             const a = document.createElement("a");

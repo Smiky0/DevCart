@@ -2,28 +2,18 @@ import { createHmac, timingSafeEqual } from "crypto";
 
 const VERSION = "v1";
 
-/**
- * Opaque, tamper-proof pagination cursors.
- *
- * Format: v1.<base64url(payload)>.<hmac-sha256 signature>
- * The signature covers the version + payload, so any modification
- * (different id, timestamp, or structure) invalidates the cursor.
- */
 export interface CursorPayload {
-    /** updatedAt of the last row on the previous page (ISO string) */
     u: string;
-    /** id of the last row on the previous page (tiebreaker) */
     i: string;
 }
 
-// cuids are ~25 chars; cap to reject absurd payloads early
 const MAX_ID_LENGTH = 64;
 
 function getSecret(): string {
-    const secret = process.env.CURSOR_SECRET ?? process.env.NEXTAUTH_SECRET ?? "";
+    const secret = process.env.CURSOR_SECRET ?? process.env.AUTH_SECRET ?? "";
     if (!secret) {
         throw new Error(
-            "Missing CURSOR_SECRET (or NEXTAUTH_SECRET fallback) for cursor signing.",
+            "Missing CURSOR_SECRET (or AUTH_SECRET fallback) for cursor signing.",
         );
     }
     return secret;
@@ -38,10 +28,6 @@ export function encodeCursor(payload: CursorPayload): string {
     return `${VERSION}.${body}.${sign(`${VERSION}.${body}`)}`;
 }
 
-/**
- * Verify + decode a cursor. Returns null when anything is off:
- * wrong version, bad signature (tamper), malformed payload.
- */
 export function decodeCursor(cursor: unknown): CursorPayload | null {
     if (typeof cursor !== "string") return null;
     const parts = cursor.split(".");
@@ -49,7 +35,6 @@ export function decodeCursor(cursor: unknown): CursorPayload | null {
     const [version, body, signature] = parts;
     if (version !== VERSION || !body || !signature) return null;
 
-    // constant-time comparison so response timing can't leak the signature
     const expected = Buffer.from(sign(`${version}.${body}`));
     const provided = Buffer.from(signature);
     if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
