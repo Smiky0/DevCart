@@ -19,6 +19,9 @@ const store = new Map<string, CacheEntry>();
 // are swept first, then the oldest live entry is evicted at the cap.
 const MAX_ENTRIES = 500;
 
+/** Shared TTL for catalog reads (list pages, categories, product detail). */
+export const CATALOG_CACHE_TTL_MS = 60_000;
+
 let version = 0;
 
 /** Invalidate every catalog cache entry immediately. Call after mutations. */
@@ -62,6 +65,15 @@ export function catalogCacheKey(params: {
     limit?: number | null;
 }): string {
     return `catalog:v${version}:${params.scope}:${params.category ?? ""}:${params.q ?? ""}:${params.limit ?? ""}:${params.cursor ?? ""}`;
+}
+
+/**
+ * Versioned key for a single catalog entity (e.g. one product page). Same
+ * version counter as the list keys, so create/archive/restore/publish
+ * invalidates detail pages and list pages together.
+ */
+export function catalogEntityKey(scope: string, identifier: string): string {
+    return `catalog:v${version}:${scope}:${identifier}`;
 }
 
 /**

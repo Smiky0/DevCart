@@ -3,6 +3,7 @@
 import { addProduct } from "@/server/actions/product";
 import { DEFAULT_CATEGORIES } from "@/lib/categories";
 import {
+    COVER_CACHE_CONTROL,
     MAX_COVER_IMAGE_SIZE,
     MAX_PRODUCT_FILE_SIZE,
     MAX_PRODUCT_IMAGES,
@@ -87,6 +88,9 @@ export default function NewProductPage() {
                         method: "PUT",
                         headers: {
                             "Content-Type": file.type,
+                            // Unsigned standard header: the presigner never
+                            // signs cache-control (same as Content-Type).
+                            "Cache-Control": COVER_CACHE_CONTROL,
                             "x-amz-meta-originalfilename": metadata.originalfilename,
                             "x-amz-meta-uploadedby": metadata.uploadedby,
                             "x-amz-meta-uploadedat": metadata.uploadedat,

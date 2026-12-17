@@ -1,5 +1,5 @@
 import { Prisma } from "@/lib/generated/prisma/client";
-import { cached, catalogCacheKey } from "@/lib/cache";
+import { cached, catalogCacheKey, CATALOG_CACHE_TTL_MS } from "@/lib/cache";
 import { InvalidCursorError } from "@/lib/paginationErrors";
 import prisma from "@/lib/prisma";
 import { decodeCursor, encodeCursor } from "@/lib/cursor";
@@ -7,10 +7,6 @@ import { decodeCursor, encodeCursor } from "@/lib/cursor";
 export const DEFAULT_PAGE_SIZE = 12;
 export const MAX_PAGE_SIZE = 50;
 const MAX_QUERY_LENGTH = 100;
-
-// Origin-side cache TTL for catalog reads. Mutations bump the catalog version,
-// so published/archived/edited products never wait for the TTL to expire.
-const CATALOG_CACHE_TTL_MS = 60_000;
 
 export interface ProductPage {
     items: {

@@ -5,6 +5,7 @@ import {
     catalogCacheGet,
     catalogCacheKey,
     catalogCacheSet,
+    catalogEntityKey,
 } from "@/lib/cache";
 
 afterEach(() => {
@@ -29,6 +30,20 @@ describe("catalogCacheKey", () => {
         const after = catalogCacheKey({ scope: "products" });
 
         expect(before).not.toBe(after);
+    });
+});
+
+describe("catalogEntityKey", () => {
+    it("is stable per identifier and changes on version bump", () => {
+        const a = catalogEntityKey("product", "some-slug");
+        const b = catalogEntityKey("product", "some-slug");
+        const other = catalogEntityKey("product", "other-slug");
+        bumpCatalogVersion();
+        const c = catalogEntityKey("product", "some-slug");
+
+        expect(a).toBe(b);
+        expect(a).not.toBe(other);
+        expect(a).not.toBe(c);
     });
 });
 

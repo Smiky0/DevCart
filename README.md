@@ -127,6 +127,8 @@ A temporary object becomes a permanent asset only when the listing is created. A
 
 Both buckets should carry a lifecycle rule that deletes anything remaining under `temp/` after two days. A seller who uploads a file and abandons the form costs nothing, because the object is reclaimed automatically. This works together with the quota so storage growth is bounded from both sides: deliberate use is capped for each account, and abandoned use disappears on its own.
 
+Cover images are uploaded with `Cache-Control: public, max-age=31536000, immutable`, sent as an unsigned standard header on the presigned PUT (the signer never binds `cache-control`, the same way `Content-Type` already works). Cover keys are random UUIDs that are never reused, so browsers and CDNs can keep them across sessions; the promote copy carries the header over to the permanent key.
+
 The quota defaults to 2 GiB of permanent storage for each account across the public and private buckets and can be adjusted with `MAX_USER_STORAGE_BYTES`. Usage is measured from R2 itself rather than from database records, so orphaned and in-flight objects are always included in the count. If the usage query cannot be completed, the check fails open and the quota is enforced again when the listing is created. Availability during a storage outage is preferred over strict enforcement, and the guarantee is still kept at the point where bytes become permanent.
 
 Each upload also carries metadata for the original file name, the account that uploaded it, and the time of upload. All of it is covered by the URL signature, so it cannot be altered in transit.
@@ -225,11 +227,11 @@ For local schema changes, use `pnpm exec prisma migrate dev`.
 
 Configure both R2 buckets with:
 
-| Setting         | Value                                            |
-| --------------- | ------------------------------------------------ |
-| Allowed origins | `http://localhost:3000`                          |
-| Allowed methods | `GET`, `PUT`, `HEAD`                             |
-| Allowed headers | `content-type`, `content-length`, `x-amz-meta-*` |
+| Setting         | Value                                                             |
+| --------------- | ----------------------------------------------------------------- |
+| Allowed origins | `http://localhost:3000`                                           |
+| Allowed methods | `GET`, `PUT`, `HEAD`                                              |
+| Allowed headers | `content-type`, `content-length`, `cache-control`, `x-amz-meta-*` |
 
 Also add a lifecycle rule to **both** buckets (Cloudflare dashboard → bucket → Settings → Lifecycle rules): prefix `temp/`, delete objects after 2 days. Uploads land in `temp/` first and are promoted to `uploads/` only when a listing is created, so this rule reclaims abandoned uploads.
 

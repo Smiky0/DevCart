@@ -1,8 +1,14 @@
+/* eslint-disable react-hooks/purity --
+   Observability timing in a request-scoped server component: RSC renders are
+   async and never re-rendered, so impure performance.now() calls cannot cause
+   unstable output. Mirrors the phase timing in app/api/products. */
+
 import AddToCartButton from "@/components/products/buttons/AddToCartButton";
 import DownloadAssetButton from "@/components/products/buttons/DownloadAssetButton";
 import ImageCarousel from "@/components/products/ImageCarousel";
 import { FadeIn, ScaleIn } from "@/components/motion/MotionWrappers";
 import { getSessionUser } from "@/lib/auth/session";
+import { cached, catalogEntityKey, CATALOG_CACHE_TTL_MS } from "@/lib/cache";
 import prisma from "@/lib/prisma";
 import { formatCurrency } from "@/lib/currency";
 import { ACCESS_GRANTING_PURCHASE_STATUSES } from "@/lib/purchases/access";
@@ -13,17 +19,28 @@ import { ArrowLeftIcon } from "@phosphor-icons/react/dist/ssr";
 import { cache } from "react";
 import type { Metadata } from "next";
 
-const loadProduct = cache(async (identifier: string) => {
-    return prisma.product.findFirst({
-        where: {
-            OR: [{ slug: identifier }, { id: identifier }],
-        },
-        include: {
-            fileAsset: true,
-            category: { select: { name: true, slug: true } },
-        },
-    });
-});
+// Mirrors SLOW_QUERY_MS in app/api/products: renders above this threshold are
+// logged with a phase breakdown so DB round-trip tails stay observable.
+const SLOW_RENDER_MS = 1000;
+
+// The product core (title, price, description, images, category, fileAsset)
+// is identical for every visitor, so it goes through the shared origin cache.
+// React cache() additionally dedupes generateMetadata + page in one render.
+// Mutations bump the catalog version, so publish/archive land immediately.
+// Ownership and session stay per-request and uncached on purpose.
+const loadProduct = cache((identifier: string) =>
+    cached(catalogEntityKey("product", identifier), CATALOG_CACHE_TTL_MS, () =>
+        prisma.product.findFirst({
+            where: {
+                OR: [{ slug: identifier }, { id: identifier }],
+            },
+            include: {
+                fileAsset: true,
+                category: { select: { name: true, slug: true } },
+            },
+        }),
+    ),
+);
 
 export async function generateMetadata({
     params,
@@ -66,18 +83,26 @@ export default async function ProductPage({
 }: {
     params: Promise<{ productId: string }>;
 }) {
+    const renderStart = performance.now();
     const identifier = (await params).productId;
 
-    const user = await getSessionUser();
+    // Session and product load are independent; ownership needs the product id
+    // so it runs after. RSC cannot set Server-Timing response headers, so slow
+    // renders log a phase breakdown instead (mirrors the products route).
+    const [user, product] = await Promise.all([
+        getSessionUser(),
+        loadProduct(identifier),
+    ]);
     const userId = user?.id;
+    const loadMs = performance.now() - renderStart;
 
-    const product = await loadProduct(identifier);
     if (!product) {
         return notFound();
     }
 
     const productId = product.id;
     const isSeller = userId === product.sellerId;
+    const ownershipStart = performance.now();
     const ownedItem =
         userId && !isSeller
             ? await prisma.purchaseItem.findFirst({
@@ -91,10 +116,20 @@ export default async function ProductPage({
                   select: { id: true },
               })
             : null;
+    const ownershipMs = performance.now() - ownershipStart;
     const isOwned = Boolean(ownedItem);
 
     if (!product.isPublished && !isSeller && !isOwned) {
         return notFound();
+    }
+
+    const totalMs = performance.now() - renderStart;
+    if (totalMs > SLOW_RENDER_MS) {
+        console.warn(
+            `[monitoring] slow product page render: ${totalMs.toFixed(0)}ms ` +
+                `(load=${loadMs.toFixed(1)}ms ownership=${ownershipMs.toFixed(1)}ms ` +
+                `published=${product.isPublished} id=${identifier})`,
+        );
     }
 
     return (
