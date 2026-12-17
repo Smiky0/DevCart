@@ -117,12 +117,21 @@ Restoring an archived product returns it as a draft. Publishing requires a store
 
 ## Storage and Downloads
 
-- Uploads use presigned URLs; bytes go directly from the browser to R2.
-- An uploaded key is only accepted when it is a single object under `uploads/<userId>/`.
-- Product files are size-checked against R2 before the listing is created.
-- Downloads require either the seller identity or an access-granting purchase.
-- Private files are streamed with `Content-Disposition: attachment`, `nosniff`, and `private, no-store`.
-- Public buckets contain cover images only.
+Product uploads follow a staged pipeline that keeps untrusted input out of the permanent store and gives the server full control over every object that ends up behind a listing.
+
+When a seller selects a file, the studio asks `POST /api/upload` for a short lived upload URL. The route authenticates the user, applies a rate limit for that account, validates the file name, type, and size against the configured limits, and checks the account's storage quota. The browser then sends the bytes straight to Cloudflare R2, so file data never passes through the application server.
+
+New uploads land in a temporary namespace under `temp/<userId>/`. The presigned URL is bound to the exact byte count of the request, so a transfer larger than the validated size fails R2's signature check and is refused before any extra byte is stored.
+
+A temporary object becomes a permanent asset only when the listing is created. At that moment the server confirms the object exists in R2 and that its size matches the claimed size, checks the quota once more, and copies the object to its final key at `uploads/<userId>/`. Only keys produced by this step are written to PostgreSQL, so the client can never choose a permanent location. If the database write then fails, the promoted copy is removed and the temporary object is kept, which lets the seller retry without uploading again.
+
+Both buckets should carry a lifecycle rule that deletes anything remaining under `temp/` after two days. A seller who uploads a file and abandons the form costs nothing, because the object is reclaimed automatically. This works together with the quota so storage growth is bounded from both sides: deliberate use is capped for each account, and abandoned use disappears on its own.
+
+The quota defaults to 2 GiB of permanent storage for each account across the public and private buckets and can be adjusted with `MAX_USER_STORAGE_BYTES`. Usage is measured from R2 itself rather than from database records, so orphaned and in-flight objects are always included in the count. If the usage query cannot be completed, the check fails open and the quota is enforced again when the listing is created. Availability during a storage outage is preferred over strict enforcement, and the guarantee is still kept at the point where bytes become permanent.
+
+Each upload also carries metadata for the original file name, the account that uploaded it, and the time of upload. All of it is covered by the URL signature, so it cannot be altered in transit.
+
+Downloads are unchanged in policy. Private product files stream only to the seller or to a buyer holding a purchase that grants access, served with attachment disposition, `nosniff`, and `private, no store` caching. The quota, promotion, and metadata paths are covered by dedicated unit tests alongside the rest of the upload route suite.
 
 ## Reliability
 
@@ -184,6 +193,7 @@ Optional services:
 | `RESEND_API_KEY` / `EMAIL_FROM`         | Receipt and order-status delivery                          |
 | `OUTBOX_SECRET`                         | Bearer auth for `/api/jobs/email-outbox`                   |
 | `RECONCILIATION_SECRET`                 | Bearer auth for `/api/jobs/reconcile`                      |
+| `MAX_USER_STORAGE_BYTES`                | Per-user permanent storage quota (default 2 GiB)           |
 | `TRUST_PROXY_HOPS`                      | Exact proxy count for rate-limit identity                  |
 | `DATABASE_POOL_SIZE`                    | Pool size for the plain-PostgreSQL driver                  |
 | `SENTRY_AUTH_TOKEN`                     | Source-map upload during builds                            |
@@ -215,6 +225,8 @@ Configure both R2 buckets with:
 | Allowed origins | `http://localhost:3000`                          |
 | Allowed methods | `GET`, `PUT`, `HEAD`                             |
 | Allowed headers | `content-type`, `content-length`, `x-amz-meta-*` |
+
+Also add a lifecycle rule to **both** buckets (Cloudflare dashboard → bucket → Settings → Lifecycle rules): prefix `temp/`, delete objects after 2 days. Uploads land in `temp/` first and are promoted to `uploads/` only when a listing is created, so this rule reclaims abandoned uploads.
 
 Forward Stripe webhooks locally:
 

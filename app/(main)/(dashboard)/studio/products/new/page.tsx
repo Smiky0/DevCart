@@ -89,6 +89,7 @@ export default function NewProductPage() {
                             "Content-Type": file.type,
                             "x-amz-meta-originalfilename": metadata.originalfilename,
                             "x-amz-meta-uploadedby": metadata.uploadedby,
+                            "x-amz-meta-uploadedat": metadata.uploadedat,
                         },
                         body: file,
                     });
@@ -142,6 +143,7 @@ export default function NewProductPage() {
                     "Content-Type": file.type,
                     "x-amz-meta-originalfilename": metadata.originalfilename,
                     "x-amz-meta-uploadedby": metadata.uploadedby,
+                    "x-amz-meta-uploadedat": metadata.uploadedat,
                 },
                 body: file,
             });

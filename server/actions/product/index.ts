@@ -5,6 +5,8 @@ import prisma from "@/lib/prisma";
 import { revalidatePath } from "next/cache";
 import { createProductSlug } from "@/lib/product/slug";
 import { isValidImageKey, verifyProductFile } from "@/lib/product/uploads";
+import { deleteObjectQuietly, promoteObject } from "@/lib/upload/promote";
+import { getMaxUserStorageBytes, getUserStorageUsage } from "@/lib/upload/quota";
 import {
     firstIssueMessage,
     productImagesSchema,
@@ -15,6 +17,11 @@ interface ActionResult {
     success: boolean;
     message: string;
     productId?: string;
+}
+
+interface PromotedObject {
+    bucket: string | undefined;
+    key: string;
 }
 
 async function findOwnedProduct(productId: string, userId: string) {
@@ -34,6 +41,31 @@ async function findOwnedProduct(productId: string, userId: string) {
         return { product: null, error: "You don't own the product." };
     }
     return { product, error: null };
+}
+
+/**
+ * Authoritative quota gate at promote time. Fail open on listing errors (the
+ * upload route already gated issuance); fail closed when the sum is truncated
+ * because the user clearly has an excessive number of objects.
+ */
+async function canAllocateStorage(
+    userId: string,
+    additionalBytes: number,
+): Promise<boolean> {
+    try {
+        const usage = await getUserStorageUsage(userId);
+        if (!usage.complete) return false;
+        return usage.bytes + additionalBytes <= getMaxUserStorageBytes();
+    } catch (error) {
+        console.error("Storage quota check failed; allowing product creation:", error);
+        return true;
+    }
+}
+
+async function rollbackPromoted(promoted: PromotedObject[]): Promise<void> {
+    await Promise.all(
+        promoted.map(({ bucket, key }) => deleteObjectQuietly(bucket, key)),
+    );
 }
 
 function revalidateProduct(productId: string) {
@@ -98,6 +130,38 @@ export async function addProduct(formData: FormData): Promise<ActionResult> {
         return { success: false, message: "Invalid product file." };
     }
 
+    if (!(await canAllocateStorage(userId, fileSize))) {
+        return {
+            success: false,
+            message: "Storage limit reached for your account.",
+        };
+    }
+
+    // Promote temp objects into the permanent namespace. Only server-derived
+    // `uploads/` keys are ever written to the database.
+    const fileKey = await promoteObject(
+        process.env.R2_PRIVATE_BUCKET,
+        storageKey,
+        userId,
+    );
+    if (!fileKey) {
+        return { success: false, message: "Invalid product file." };
+    }
+    const promoted: PromotedObject[] = [
+        { bucket: process.env.R2_PRIVATE_BUCKET, key: fileKey },
+    ];
+
+    const finalImages: string[] = [];
+    for (const key of images) {
+        const finalKey = await promoteObject(process.env.R2_PUBLIC_BUCKET, key, userId);
+        if (!finalKey) {
+            await rollbackPromoted(promoted);
+            return { success: false, message: "Invalid image data." };
+        }
+        promoted.push({ bucket: process.env.R2_PUBLIC_BUCKET, key: finalKey });
+        finalImages.push(finalKey);
+    }
+
     try {
         const product = await prisma.product.create({
             data: {
@@ -107,17 +171,24 @@ export async function addProduct(formData: FormData): Promise<ActionResult> {
                 price,
                 slug: createProductSlug(title),
                 categoryId: categoryRecord.id,
-                images,
+                images: finalImages,
                 isPublished: true,
                 fileAsset: {
                     create: {
                         fileName,
                         fileSize,
-                        storageKey,
+                        storageKey: fileKey,
                     },
                 },
             },
         });
+
+        // Best-effort temp cleanup; the bucket lifecycle rule sweeps anything
+        // left behind by a failed or abandoned attempt.
+        await deleteObjectQuietly(process.env.R2_PRIVATE_BUCKET, storageKey);
+        await Promise.all(
+            images.map((key) => deleteObjectQuietly(process.env.R2_PUBLIC_BUCKET, key)),
+        );
 
         revalidatePath("/studio");
         revalidatePath("/");
@@ -128,6 +199,8 @@ export async function addProduct(formData: FormData): Promise<ActionResult> {
         };
     } catch (err) {
         console.error("Failed to create product:", err);
+        // Keep temp objects so the seller can retry; drop promoted copies.
+        await rollbackPromoted(promoted);
         return {
             success: false,
             message: "Failed to create product. Please try again.",

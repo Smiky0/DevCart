@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
     uploadLimit: vi.fn(),
     getSignedUrl: vi.fn(),
     putCommands: [] as Record<string, unknown>[],
+    getUserStorageUsage: vi.fn(),
+    getMaxUserStorageBytes: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/session", () => ({
@@ -16,6 +18,11 @@ vi.mock("@/lib/ratelimit", () => ({
 }));
 
 vi.mock("@/lib/cloudflareR2", () => ({ r2: { send: vi.fn() } }));
+
+vi.mock("@/lib/upload/quota", () => ({
+    getUserStorageUsage: mocks.getUserStorageUsage,
+    getMaxUserStorageBytes: mocks.getMaxUserStorageBytes,
+}));
 
 vi.mock("@aws-sdk/client-s3", () => ({
     PutObjectCommand: class {
@@ -54,6 +61,8 @@ describe("POST /api/upload", () => {
         mocks.getRegisteredUser.mockResolvedValue(session);
         mocks.uploadLimit.mockResolvedValue({ success: true });
         mocks.getSignedUrl.mockResolvedValue("https://signed.example.com/upload");
+        mocks.getUserStorageUsage.mockResolvedValue({ bytes: 0, complete: true });
+        mocks.getMaxUserStorageBytes.mockReturnValue(2 * 1024 * 1024 * 1024);
     });
 
     afterEach(() => {
@@ -167,13 +176,15 @@ describe("POST /api/upload", () => {
             Metadata: {
                 originalfilename: "my_cover_image__v2_.png",
                 uploadedby: userId,
+                uploadedat: expect.any(String),
             },
         });
         expect(body.url).toBe("https://signed.example.com/upload");
-        expect(body.key).toMatch(new RegExp(`^uploads/${userId}/[0-9a-f-]+$`));
+        expect(body.key).toMatch(new RegExp(`^temp/${userId}/[0-9a-f-]+$`));
         expect(body.metadata).toEqual({
             originalfilename: "my_cover_image__v2_.png",
             uploadedby: userId,
+            uploadedat: expect.any(String),
         });
     });
 
@@ -208,6 +219,7 @@ describe("POST /api/upload", () => {
         expect([...options.unhoistableHeaders]).toEqual([
             "x-amz-meta-originalfilename",
             "x-amz-meta-uploadedby",
+            "x-amz-meta-uploadedat",
         ]);
     });
 
@@ -273,6 +285,67 @@ describe("POST /api/upload", () => {
         await expect(res.json()).resolves.toEqual({
             error: "File must be at most 150 MB.",
         });
+    });
+
+    it("rejects uploads that would exceed the storage quota", async () => {
+        mocks.getUserStorageUsage.mockResolvedValue({
+            bytes: 2 * 1024 * 1024 * 1024 - 1,
+            complete: true,
+        });
+
+        const res = await POST(
+            makeRequest({
+                filename: "bundle.zip",
+                fileType: "application/zip",
+                fileSize: 1024,
+                isPrivate: true,
+            }),
+        );
+
+        expect(res.status).toBe(413);
+        await expect(res.json()).resolves.toEqual({
+            error: "Storage limit reached for your account.",
+        });
+        expect(mocks.getSignedUrl).not.toHaveBeenCalled();
+        expect(mocks.putCommands).toHaveLength(0);
+    });
+
+    it("rejects uploads when the usage listing is truncated", async () => {
+        mocks.getUserStorageUsage.mockResolvedValue({
+            bytes: 0,
+            complete: false,
+        });
+
+        const res = await POST(
+            makeRequest({
+                filename: "bundle.zip",
+                fileType: "application/zip",
+                fileSize: 1024,
+                isPrivate: true,
+            }),
+        );
+
+        expect(res.status).toBe(413);
+        expect(mocks.getSignedUrl).not.toHaveBeenCalled();
+    });
+
+    it("fails open when the usage lookup errors", async () => {
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.getUserStorageUsage.mockRejectedValue(new Error("r2 down"));
+
+        const res = await POST(
+            makeRequest({
+                filename: "bundle.zip",
+                fileType: "application/zip",
+                fileSize: 1024,
+                isPrivate: true,
+            }),
+        );
+
+        expect(res.status).toBe(200);
+        expect(mocks.getSignedUrl).toHaveBeenCalledTimes(1);
+        expect(consoleError).toHaveBeenCalled();
+        consoleError.mockRestore();
     });
 
     it("returns 500 with a generic message when the request body is not valid JSON", async () => {

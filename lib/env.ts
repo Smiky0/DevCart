@@ -41,6 +41,7 @@ const SPEC: EnvSpec = {
         "EMAIL_FROM",
         "OUTBOX_SECRET",
         "RECONCILIATION_SECRET",
+        "MAX_USER_STORAGE_BYTES",
     ],
 };
 

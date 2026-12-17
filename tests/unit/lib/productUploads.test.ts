@@ -13,10 +13,10 @@ import {
     isValidImageKey,
     verifyProductFile,
 } from "@/lib/product/uploads";
-import { isOwnedStorageKey } from "@/lib/product/storage";
+import { isOwnedStorageKey, isTempStorageKey } from "@/lib/product/storage";
 
 const userId = "seller-1";
-const storageKey = `uploads/${userId}/file-1`;
+const storageKey = `temp/${userId}/file-1`;
 
 function makeFile(overrides: Record<string, unknown> = {}) {
     return {
@@ -29,7 +29,7 @@ function makeFile(overrides: Record<string, unknown> = {}) {
 
 describe("isOwnedStorageKey", () => {
     it("accepts a single object directly under the user's prefix", () => {
-        expect(isOwnedStorageKey(storageKey, userId)).toBe(true);
+        expect(isOwnedStorageKey(`uploads/${userId}/file-1`, userId)).toBe(true);
     });
 
     it("rejects another user's prefix", () => {
@@ -43,6 +43,26 @@ describe("isOwnedStorageKey", () => {
     it("rejects traversal and empty keys", () => {
         expect(isOwnedStorageKey(`uploads/${userId}/..`, userId)).toBe(false);
         expect(isOwnedStorageKey(`uploads/${userId}/`, userId)).toBe(false);
+    });
+});
+
+describe("isTempStorageKey", () => {
+    it("accepts a single object directly under the user's temp prefix", () => {
+        expect(isTempStorageKey(`temp/${userId}/file-1`, userId)).toBe(true);
+    });
+
+    it("rejects another user's temp prefix", () => {
+        expect(isTempStorageKey(`temp/seller-2/file-1`, userId)).toBe(false);
+    });
+
+    it("rejects permanent keys", () => {
+        expect(isTempStorageKey(`uploads/${userId}/file-1`, userId)).toBe(false);
+    });
+
+    it("rejects nested, traversal, and empty keys", () => {
+        expect(isTempStorageKey(`temp/${userId}/nested/file-1`, userId)).toBe(false);
+        expect(isTempStorageKey(`temp/${userId}/..`, userId)).toBe(false);
+        expect(isTempStorageKey(`temp/${userId}/`, userId)).toBe(false);
     });
 });
 
@@ -75,8 +95,15 @@ describe("verifyProductFile", () => {
 
     it("rejects a storage key owned by another user without calling R2", async () => {
         await expect(
+            verifyProductFile(makeFile({ storageKey: "temp/seller-2/file-1" }), userId),
+        ).resolves.toBe(false);
+        expect(mocks.send).not.toHaveBeenCalled();
+    });
+
+    it("rejects permanent uploads/ keys without calling R2", async () => {
+        await expect(
             verifyProductFile(
-                makeFile({ storageKey: "uploads/seller-2/file-1" }),
+                makeFile({ storageKey: `uploads/${userId}/file-1` }),
                 userId,
             ),
         ).resolves.toBe(false);
@@ -108,8 +135,9 @@ describe("verifyProductFile", () => {
 });
 
 describe("isValidImageKey", () => {
-    it("only accepts object keys belonging to the current user", () => {
-        expect(isValidImageKey(`uploads/${userId}/cover.png`, userId)).toBe(true);
-        expect(isValidImageKey(`uploads/seller-2/cover.png`, userId)).toBe(false);
+    it("only accepts temp object keys belonging to the current user", () => {
+        expect(isValidImageKey(`temp/${userId}/cover.png`, userId)).toBe(true);
+        expect(isValidImageKey(`temp/seller-2/cover.png`, userId)).toBe(false);
+        expect(isValidImageKey(`uploads/${userId}/cover.png`, userId)).toBe(false);
     });
 });

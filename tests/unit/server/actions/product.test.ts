@@ -10,6 +10,10 @@ const mocks = vi.hoisted(() => ({
     cartItemDeleteMany: vi.fn(),
     transaction: vi.fn(),
     revalidatePath: vi.fn(),
+    promoteObject: vi.fn(),
+    deleteObjectQuietly: vi.fn(),
+    getUserStorageUsage: vi.fn(),
+    getMaxUserStorageBytes: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/session", () => ({
@@ -30,9 +34,20 @@ vi.mock("@/lib/prisma", () => ({
 }));
 
 vi.mock("@/lib/product/uploads", () => ({
-    isValidImageKey: (key: string, ownerId: string) =>
-        key.startsWith(`uploads/${ownerId}/`),
+    isValidImageKey: (key: string, ownerId: string) => key.startsWith(`temp/${ownerId}/`),
     verifyProductFile: mocks.verifyProductFile,
+}));
+
+vi.mock("@/lib/upload/promote", () => ({
+    promoteObject: mocks.promoteObject,
+    deleteObjectQuietly: mocks.deleteObjectQuietly,
+    tempToFinalKey: (tempKey: string, uid: string) =>
+        `uploads/${uid}/${tempKey.slice(`temp/${uid}/`.length)}`,
+}));
+
+vi.mock("@/lib/upload/quota", () => ({
+    getUserStorageUsage: mocks.getUserStorageUsage,
+    getMaxUserStorageBytes: mocks.getMaxUserStorageBytes,
 }));
 
 vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
@@ -54,10 +69,10 @@ function makeFormData(overrides: Record<string, string | null> = {}) {
         description: "A nice kit",
         price: "19.99",
         category: "UI Kits",
-        images: JSON.stringify([`uploads/${userId}/img-1`]),
+        images: JSON.stringify([`temp/${userId}/img-1`]),
         fileName: "bundle.zip",
         fileSize: "1048576",
-        storageKey: `uploads/${userId}/file-1`,
+        storageKey: `temp/${userId}/file-1`,
         ...overrides,
     };
     for (const [key, value] of Object.entries(base)) {
@@ -82,6 +97,15 @@ describe("addProduct", () => {
         mocks.productCreate.mockResolvedValue({ id: productId });
         mocks.categoryFindUnique.mockResolvedValue({ id: "category-1" });
         mocks.verifyProductFile.mockResolvedValue(true);
+        mocks.getUserStorageUsage.mockResolvedValue({ bytes: 0, complete: true });
+        mocks.getMaxUserStorageBytes.mockReturnValue(2 * 1024 * 1024 * 1024);
+        mocks.deleteObjectQuietly.mockResolvedValue(undefined);
+        mocks.promoteObject.mockImplementation(
+            (bucket: string | undefined, key: string, uid: string) =>
+                key.startsWith(`temp/${uid}/`)
+                    ? `uploads/${uid}/${key.slice(`temp/${uid}/`.length)}`
+                    : null,
+        );
     });
 
     it("rejects unauthenticated users", async () => {
@@ -119,14 +143,14 @@ describe("addProduct", () => {
 
     it("rejects images that belong to another user", async () => {
         const result = await addProduct(
-            makeFormData({ images: JSON.stringify(["uploads/other/img-1"]) }),
+            makeFormData({ images: JSON.stringify(["temp/other/img-1"]) }),
         );
 
         expect(result.message).toBe("Invalid image data.");
     });
 
     it("rejects more than five images", async () => {
-        const images = Array.from({ length: 6 }, (_, i) => `uploads/${userId}/img-${i}`);
+        const images = Array.from({ length: 6 }, (_, i) => `temp/${userId}/img-${i}`);
 
         const result = await addProduct(makeFormData({ images: JSON.stringify(images) }));
 
@@ -154,10 +178,11 @@ describe("addProduct", () => {
         mocks.verifyProductFile.mockResolvedValue(false);
 
         const result = await addProduct(
-            makeFormData({ storageKey: "uploads/other/file-1" }),
+            makeFormData({ storageKey: "temp/other/file-1" }),
         );
 
         expect(result.message).toBe("Invalid product file.");
+        expect(mocks.promoteObject).not.toHaveBeenCalled();
     });
 
     it("rejects categories that are not configured", async () => {
@@ -207,6 +232,100 @@ describe("addProduct", () => {
         });
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/studio");
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/");
+        // Temp objects are cleaned up after the permanent keys are stored.
+        expect(mocks.deleteObjectQuietly).toHaveBeenCalledWith(
+            process.env.R2_PRIVATE_BUCKET,
+            `temp/${userId}/file-1`,
+        );
+        expect(mocks.deleteObjectQuietly).toHaveBeenCalledWith(
+            process.env.R2_PUBLIC_BUCKET,
+            `temp/${userId}/img-1`,
+        );
+    });
+
+    it("promotes temp objects into the permanent namespace before writing", async () => {
+        await addProduct(makeFormData());
+
+        expect(mocks.promoteObject).toHaveBeenCalledWith(
+            process.env.R2_PRIVATE_BUCKET,
+            `temp/${userId}/file-1`,
+            userId,
+        );
+        expect(mocks.promoteObject).toHaveBeenCalledWith(
+            process.env.R2_PUBLIC_BUCKET,
+            `temp/${userId}/img-1`,
+            userId,
+        );
+    });
+
+    it("rejects when the file promote fails", async () => {
+        mocks.promoteObject.mockReturnValue(null);
+
+        const result = await addProduct(makeFormData());
+
+        expect(result.message).toBe("Invalid product file.");
+        expect(mocks.productCreate).not.toHaveBeenCalled();
+    });
+
+    it("rolls back the promoted file when an image promote fails", async () => {
+        mocks.promoteObject
+            .mockReturnValueOnce(`uploads/${userId}/file-1`)
+            .mockReturnValueOnce(null);
+
+        const result = await addProduct(makeFormData());
+
+        expect(result.message).toBe("Invalid image data.");
+        expect(mocks.productCreate).not.toHaveBeenCalled();
+        expect(mocks.deleteObjectQuietly).toHaveBeenCalledWith(
+            process.env.R2_PRIVATE_BUCKET,
+            `uploads/${userId}/file-1`,
+        );
+        expect(mocks.deleteObjectQuietly).not.toHaveBeenCalledWith(
+            process.env.R2_PRIVATE_BUCKET,
+            `temp/${userId}/file-1`,
+        );
+    });
+
+    it("keeps temp objects and drops promoted copies when prisma rejects", async () => {
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.productCreate.mockRejectedValue(new Error("db down"));
+
+        const result = await addProduct(makeFormData());
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain("Failed to create product");
+        expect(consoleError).toHaveBeenCalled();
+        expect(mocks.deleteObjectQuietly).toHaveBeenCalledWith(
+            process.env.R2_PRIVATE_BUCKET,
+            `uploads/${userId}/file-1`,
+        );
+        expect(mocks.deleteObjectQuietly).not.toHaveBeenCalledWith(
+            process.env.R2_PRIVATE_BUCKET,
+            `temp/${userId}/file-1`,
+        );
+    });
+
+    it("rejects when the storage quota is exhausted", async () => {
+        mocks.getUserStorageUsage.mockResolvedValue({
+            bytes: 2 * 1024 * 1024 * 1024,
+            complete: true,
+        });
+
+        const result = await addProduct(makeFormData());
+
+        expect(result.message).toBe("Storage limit reached for your account.");
+        expect(mocks.promoteObject).not.toHaveBeenCalled();
+        expect(mocks.productCreate).not.toHaveBeenCalled();
+    });
+
+    it("fails open on quota lookup errors", async () => {
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.getUserStorageUsage.mockRejectedValue(new Error("r2 down"));
+
+        const result = await addProduct(makeFormData());
+
+        expect(result.success).toBe(true);
+        expect(consoleError).toHaveBeenCalled();
     });
 
     it("returns failure when prisma rejects", async () => {
