@@ -63,7 +63,9 @@ describe("GET /api/products", () => {
         const body = await res.json();
         expect(body.items).toEqual(validPage.items);
         expect(body.nextCursor).toBeNull();
-        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(res.headers.get("cache-control")).toBe(
+            "public, max-age=30, stale-while-revalidate=60",
+        );
         const timing = res.headers.get("server-timing") ?? "";
         expect(timing).toMatch(/auth;dur=[\d.]+/);
         expect(timing).toMatch(/ratelimit;dur=[\d.]+/);

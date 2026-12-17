@@ -29,11 +29,12 @@ vi.mock("@/lib/prisma", () => ({
     },
 }));
 
+import { bumpCatalogVersion } from "@/lib/cache";
 import { GET as productsGET } from "@/app/api/products/route";
 import { listProducts } from "@/lib/products";
 import { encodeCursor } from "@/lib/cursor";
 import { NextRequest } from "next/server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const CATEGORIES = ["Templates", "Icons", "Education"] as const;
 const CATEGORY_IDS: Record<(typeof CATEGORIES)[number], string> = {
@@ -148,6 +149,12 @@ describe.skipIf(!TEST_DATABASE_URL)("keyset pagination (real database)", () => {
 
     afterAll(async () => {
         await prisma?.$disconnect();
+    });
+
+    beforeEach(() => {
+        // Each test asserts against live database state; bypass the origin
+        // cache so a page cached by an earlier test can never mask a write.
+        bumpCatalogVersion();
     });
 
     it("covers every product exactly once across all pages", async () => {

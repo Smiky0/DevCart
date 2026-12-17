@@ -110,6 +110,14 @@ const nextConfig: NextConfig = {
         serverActions: {
             bodySizeLimit: "10mb",
         },
+        // Client router cache: reuse dynamic RSC payloads on back/forward
+        // navigation for 30s, matching the catalog HTTP cache window.
+        // Server-action mutations call revalidatePath, which purges this
+        // cache for the affected routes.
+        staleTimes: {
+            dynamic: 30,
+            static: 300,
+        },
     },
 };
 

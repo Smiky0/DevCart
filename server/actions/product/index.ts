@@ -3,6 +3,7 @@
 import { getRegisteredUser } from "@/lib/auth/session";
 import prisma from "@/lib/prisma";
 import { revalidatePath } from "next/cache";
+import { bumpCatalogVersion } from "@/lib/cache";
 import { createProductSlug } from "@/lib/product/slug";
 import { isValidImageKey, verifyProductFile } from "@/lib/product/uploads";
 import { deleteObjectQuietly, promoteObject } from "@/lib/upload/promote";
@@ -69,6 +70,7 @@ async function rollbackPromoted(promoted: PromotedObject[]): Promise<void> {
 }
 
 function revalidateProduct(productId: string) {
+    bumpCatalogVersion();
     revalidatePath("/studio");
     revalidatePath("/");
     revalidatePath(`/product/${productId}`);
@@ -190,6 +192,7 @@ export async function addProduct(formData: FormData): Promise<ActionResult> {
             images.map((key) => deleteObjectQuietly(process.env.R2_PUBLIC_BUCKET, key)),
         );
 
+        bumpCatalogVersion();
         revalidatePath("/studio");
         revalidatePath("/");
         return {

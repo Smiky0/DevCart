@@ -145,6 +145,11 @@ Downloads are unchanged in policy. Private product files stream only to the sell
 
 The catalog uses keyset pagination over `(updatedAt DESC, id DESC)`. Row-value seeks keep deep pages flat rather than degrading like `OFFSET`. Cursors are signed and tamper-proof. Search uses PostgreSQL trigram indexes for substring matching and escapes user wildcards.
 
+Catalog reads are cached at two layers:
+
+- **HTTP**: `GET /api/products` responds with `public, max-age=30, stale-while-revalidate=60`. The body depends only on query parameters, so browsers serve repeat visits and back-navigation instantly and revalidate in the background. Error and 429 responses never set the header, so failures are not cached. Note that Cloudflare does not cache extensionless paths by default: add a Cache Rule for `/api/products` that respects origin headers to get CDN-level caching.
+- **Origin**: `lib/cache.ts` wraps `listProducts` and `listCategories` in a 60 second in-process TTL cache, so server-rendered pages and uncached API hits skip the database entirely. Every catalog mutation (create, archive, restore, publish) bumps a version embedded in each cache key, making stale entries unreachable immediately; survivors simply expire. The cache fails open by construction: a miss runs the query.
+
 ## Getting Started
 
 ### Requirements

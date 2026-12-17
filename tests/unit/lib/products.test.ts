@@ -8,6 +8,7 @@ vi.mock("@/lib/prisma", () => ({
     default: { $queryRaw: mocks.queryRaw },
 }));
 
+import { bumpCatalogVersion } from "@/lib/cache";
 import { InvalidCursorError } from "@/lib/paginationErrors";
 import { Prisma } from "@/lib/generated/prisma/client";
 import { encodeCursor } from "@/lib/cursor";
@@ -42,7 +43,22 @@ function paramsOf(callIndex: number): unknown[] {
 
 describe("listProducts", () => {
     beforeEach(() => {
+        // Fresh catalog cache namespace per test: identical queries in
+        // different tests must not be served from a previous test's cache.
+        bumpCatalogVersion();
         mocks.queryRaw.mockReset();
+    });
+
+    it("serves identical queries from the origin cache without a second SQL call", async () => {
+        mocks.queryRaw.mockResolvedValue(
+            Array.from({ length: DEFAULT_PAGE_SIZE }, (_, i) => makeRow(i)),
+        );
+
+        const first = await listProducts({ q: "cached" });
+        const second = await listProducts({ q: "cached" });
+
+        expect(second).toEqual(first);
+        expect(mocks.queryRaw).toHaveBeenCalledTimes(1);
     });
 
     it("returns a page without a cursor when the result fills exactly", async () => {

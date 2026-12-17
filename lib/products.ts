@@ -1,4 +1,5 @@
 import { Prisma } from "@/lib/generated/prisma/client";
+import { cached, catalogCacheKey } from "@/lib/cache";
 import { InvalidCursorError } from "@/lib/paginationErrors";
 import prisma from "@/lib/prisma";
 import { decodeCursor, encodeCursor } from "@/lib/cursor";
@@ -6,6 +7,10 @@ import { decodeCursor, encodeCursor } from "@/lib/cursor";
 export const DEFAULT_PAGE_SIZE = 12;
 export const MAX_PAGE_SIZE = 50;
 const MAX_QUERY_LENGTH = 100;
+
+// Origin-side cache TTL for catalog reads. Mutations bump the catalog version,
+// so published/archived/edited products never wait for the TTL to expire.
+const CATALOG_CACHE_TTL_MS = 60_000;
 
 export interface ProductPage {
     items: {
@@ -44,16 +49,18 @@ export interface CatalogCategory {
 }
 
 export async function listCategories(): Promise<CatalogCategory[]> {
-    return prisma.category.findMany({
-        where: {
-            products: {
-                some: { isPublished: true, archivedAt: null },
+    return cached(catalogCacheKey({ scope: "categories" }), CATALOG_CACHE_TTL_MS, () =>
+        prisma.category.findMany({
+            where: {
+                products: {
+                    some: { isPublished: true, archivedAt: null },
+                },
             },
-        },
-        orderBy: { name: "asc" },
-        select: { name: true, slug: true },
-        cacheStrategy: { ttl: 60, swr: 15 },
-    });
+            orderBy: { name: "asc" },
+            select: { name: true, slug: true },
+            cacheStrategy: { ttl: 60, swr: 15 },
+        }),
+    );
 }
 
 function escapeLike(term: string): string {
@@ -94,44 +101,50 @@ export async function listProducts({
         ? Prisma.sql`AND (p."title" ILIKE ${`%${term}%`} ESCAPE '\\' OR c."name" ILIKE ${`%${term}%`} ESCAPE '\\')`
         : Prisma.empty;
 
-    const rows = await prisma.$queryRaw<ProductRow[]>(
-        Prisma.sql`
-            SELECT p."id", p."slug", p."title", c."name" AS "category",
-                   c."slug" AS "categorySlug", p."price", p."images", p."updatedAt"
-            FROM "Product" p
-            JOIN "Category" c ON c."id" = p."categoryId"
-            WHERE p."isPublished" = TRUE
-                AND p."archivedAt" IS NULL
-                ${cursorSql}
-                ${categorySql}
-                ${searchSql}
-            ORDER BY p."updatedAt" DESC, p."id" DESC
-            LIMIT ${take + 1}
-        `,
+    return cached(
+        catalogCacheKey({ scope: "products", cursor, category, q, limit: take }),
+        CATALOG_CACHE_TTL_MS,
+        async () => {
+            const rows = await prisma.$queryRaw<ProductRow[]>(
+                Prisma.sql`
+                    SELECT p."id", p."slug", p."title", c."name" AS "category",
+                           c."slug" AS "categorySlug", p."price", p."images", p."updatedAt"
+                    FROM "Product" p
+                    JOIN "Category" c ON c."id" = p."categoryId"
+                    WHERE p."isPublished" = TRUE
+                        AND p."archivedAt" IS NULL
+                        ${cursorSql}
+                        ${categorySql}
+                        ${searchSql}
+                    ORDER BY p."updatedAt" DESC, p."id" DESC
+                    LIMIT ${take + 1}
+                `,
+            );
+
+            const hasNextPage = rows.length > take;
+            const items = hasNextPage ? rows.slice(0, -1) : rows;
+            const last = items[items.length - 1];
+
+            return {
+                items: items.map(
+                    ({ id, slug, title, category, categorySlug, price, images }) => ({
+                        id,
+                        slug,
+                        title,
+                        category,
+                        categorySlug,
+                        price,
+                        images,
+                    }),
+                ),
+                nextCursor:
+                    hasNextPage && last
+                        ? encodeCursor({
+                              u: last.updatedAt.toISOString(),
+                              i: last.id,
+                          })
+                        : null,
+            } satisfies ProductPage;
+        },
     );
-
-    const hasNextPage = rows.length > take;
-    const items = hasNextPage ? rows.slice(0, -1) : rows;
-    const last = items[items.length - 1];
-
-    return {
-        items: items.map(
-            ({ id, slug, title, category, categorySlug, price, images }) => ({
-                id,
-                slug,
-                title,
-                category,
-                categorySlug,
-                price,
-                images,
-            }),
-        ),
-        nextCursor:
-            hasNextPage && last
-                ? encodeCursor({
-                      u: last.updatedAt.toISOString(),
-                      i: last.id,
-                  })
-                : null,
-    };
 }

@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
     deleteObjectQuietly: vi.fn(),
     getUserStorageUsage: vi.fn(),
     getMaxUserStorageBytes: vi.fn(),
+    bumpCatalogVersion: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/session", () => ({
@@ -51,6 +52,10 @@ vi.mock("@/lib/upload/quota", () => ({
 }));
 
 vi.mock("next/cache", () => ({ revalidatePath: mocks.revalidatePath }));
+
+vi.mock("@/lib/cache", () => ({
+    bumpCatalogVersion: mocks.bumpCatalogVersion,
+}));
 
 import {
     addProduct,
@@ -232,6 +237,7 @@ describe("addProduct", () => {
         });
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/studio");
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/");
+        expect(mocks.bumpCatalogVersion).toHaveBeenCalledTimes(1);
         // Temp objects are cleaned up after the permanent keys are stored.
         expect(mocks.deleteObjectQuietly).toHaveBeenCalledWith(
             process.env.R2_PRIVATE_BUCKET,
@@ -316,6 +322,7 @@ describe("addProduct", () => {
         expect(result.message).toBe("Storage limit reached for your account.");
         expect(mocks.promoteObject).not.toHaveBeenCalled();
         expect(mocks.productCreate).not.toHaveBeenCalled();
+        expect(mocks.bumpCatalogVersion).not.toHaveBeenCalled();
     });
 
     it("fails open on quota lookup errors", async () => {
@@ -403,6 +410,7 @@ describe("archiveProduct", () => {
         expect(mocks.transaction).toHaveBeenCalledWith(["tx:product", "tx:cart"]);
         expect(mocks.revalidatePath).toHaveBeenCalledWith(`/product/${productId}`);
         expect(mocks.revalidatePath).toHaveBeenCalledWith("/cart");
+        expect(mocks.bumpCatalogVersion).toHaveBeenCalledTimes(1);
         expect(result.success).toBe(true);
         expect(result.message).toContain("Existing buyers keep their downloads.");
     });
@@ -449,6 +457,7 @@ describe("restoreProduct", () => {
             success: true,
             message: "Product restored as a draft.",
         });
+        expect(mocks.bumpCatalogVersion).toHaveBeenCalledTimes(1);
     });
 });
 
@@ -490,6 +499,7 @@ describe("setProductPublished", () => {
             data: { isPublished: true },
         });
         expect(result.message).toBe("Product published.");
+        expect(mocks.bumpCatalogVersion).toHaveBeenCalledTimes(1);
     });
 
     it("unpublishes without requiring a file", async () => {

@@ -14,10 +14,11 @@ export default async function MainPage({
 }) {
     const { q, category } = await searchParams;
 
-    const allCategories = await listCategories();
-
-    const user = await getSessionUser();
-    const page = await listProducts({ category, q });
+    const [allCategories, user, page] = await Promise.all([
+        listCategories(),
+        getSessionUser(),
+        listProducts({ category, q }),
+    ]);
 
     return (
         <>

@@ -81,9 +81,13 @@ export async function GET(request: NextRequest) {
             );
         }
 
+        // Public catalog data keyed only by query params: cacheable by the
+        // browser and any CDN in front. Server-Timing reflects the request
+        // that produced the cached copy, which is acceptable for diagnostics.
+        // Errors and 429s never set this header, so failures are not cached.
         return NextResponse.json(page, {
             headers: {
-                "Cache-Control": "no-store",
+                "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
                 ...(degraded ? { "X-RateLimit-Degraded": "1" } : {}),
                 "Server-Timing":
                     `auth;dur=${authMs.toFixed(1)},` +
